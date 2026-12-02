@@ -133,6 +133,23 @@ class AppConfigTests(unittest.TestCase):
         self.assertEqual(config.realtime_stats_interval, 30.0)
         self.assertEqual(config.long_video_sample_interval_seconds, 30)
         self.assertEqual(config.long_video_sample_window_seconds, 15)
+        self.assertFalse(config.archive_enabled)
+
+    def test_cloud_archive_needs_explicit_opt_in_not_just_a_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            environment = {
+                "SUPABASE_URL": "https://example.supabase.co",
+                "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_test",
+                "SUPABASE_SECRET_KEY": "sb_secret_test",
+            }
+            self.assertFalse(load_config(directory, environment).archive_enabled)
+            self.assertTrue(load_config(directory, {
+                **environment, "CLASSMOOD_ARCHIVE_ENABLED": "true",
+            }).archive_enabled)
+            for invalid in ({}, {"SUPABASE_URL": environment["SUPABASE_URL"],
+                                 "SUPABASE_PUBLISHABLE_KEY": environment["SUPABASE_PUBLISHABLE_KEY"]}):
+                with self.assertRaises(ValueError):
+                    load_config(directory, {**invalid, "CLASSMOOD_ARCHIVE_ENABLED": "true"})
 
     def test_supabase_auth_requires_a_complete_valid_pair(self):
         with tempfile.TemporaryDirectory() as temp_dir:

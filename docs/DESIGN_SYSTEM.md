@@ -4,6 +4,10 @@
 
 Use the dashboard's existing typography, blue selected controls, white/gray operational surfaces, green report actions, and established spacing. Preserve native buttons, forms, tables, focus rings, and responsive overflow. Do not introduce marketing layouts or a new component library.
 
+## Privacy Notice
+
+Provide a standalone Thai draft notice accessible before login, with links from login, video upload and footer. Use a quiet, readable single-column layout, clear draft and pending approval status, visible keyboard focus, responsive wrapping, and no external assets or dependencies on the notice page. Report storage and authentication configuration only when the public config is complete and internally consistent; otherwise state that it cannot be verified. Do not present the notice as consent or require a checkbox.
+
 ## Reports
 
 Keep ID portraits at 80 by 80 pixels with fixed placeholders and existing image dialogs. ID summaries retain portraits, observed time, qualified time, and attention even if no behavior passes the policy. Hide behavior columns only if all displayed IDs have zero counts; individual zero cells use a dash. Exported spreadsheets retain full columns and numeric zeros.
@@ -33,6 +37,8 @@ Use a restrained full-width job-status band only on the rounds/history screen, w
 Remove a completed/partial job notice after its final report loads successfully, while retaining the history-table report link. A failed report load keeps the notice available. Starting another round must not dismiss unread terminal notices. An errored source keeps its stop-and-save action in history and analysis until cleanup is verified; do not replace it with only a report action. Live behavior popups belong only to the current running analysis and disappear when leaving it. Bound the visible toast stack to three items, suppress identical visible duplicates, and retain the existing automatic dismissal time.
 
 Webcam departure and explicit video stop use a labelled native dialog. Focus Stay initially; Escape/Stay cancel without DELETE and restore the opener. Disable repeat confirmation and dismissal during saving. Keep failures in the dialog and do not navigate until terminal saving is verified. New-round creation is visibly disabled while jobs or source operations are active, or discovery is unavailable.
+
+History provides a per-round delete action, disabled with a localized reason when deletion is blocked. A labelled native confirmation names the round and explains permanent local report, numeric data, portrait and statistics deletion, while source video, exports and existing cloud copies remain untouched. Focus Keep initially; Escape and Keep restore focus without a request. Disable dismissal and repeated submission while pending; retain errors for retry. A pending cleanup is marked "ลบข้อมูลยังไม่ครบ" with "ลบอีกครั้ง". Successful deletion removes the row without navigating away from an unrelated report. There is no automatic retention deletion.
 
 After a failed stop/save verification, retain a pending-verification status and a retry action in the history band and analysis controls. Escape/Stay dismisses only the dialog, not the pending lock. Leaving that analysis asks again, for video as well as webcam, until terminal saving is verified; ordinary running-video navigation is unchanged.
 

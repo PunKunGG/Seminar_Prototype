@@ -7,6 +7,82 @@ let historyRequestVersion = 0;
 const sessionHistoryState = {
   sessions: [], query: "", sort: "date", direction: -1, page: 1, pageSize: 10,
 };
+const deletedAnalysisSessions = new Set();
+let sessionDeleteRequest = null;
+
+function deleteBlockReason(item) {
+  if (typeof item.can_delete !== "boolean") return "รีโหลดเซิร์ฟเวอร์เพื่อใช้การลบรอบ";
+  return item.delete_block_reason === "running" ? "รอบนี้กำลังวิเคราะห์อยู่"
+    : item.delete_block_reason === "cloud_archive" ? "ไม่สามารถลบเมื่อเปิดใช้คลังข้อมูลบนคลาวด์"
+    : "ไม่สามารถลบรอบนี้ได้";
+}
+
+function openSessionDelete(item, opener) {
+  if (!appReady || item.can_delete !== true || sessionDeleteRequest) return;
+  const dialog = document.getElementById("sessionDeleteDialog");
+  sessionDeleteRequest = { id: item.id, opener, epoch: analysisJobsEpoch, busy: false };
+  document.getElementById("sessionDeleteTitle").textContent = `ลบรอบ ${item.name || item.id} หรือไม่`;
+  document.getElementById("sessionDeleteError").textContent = "";
+  document.getElementById("sessionDeleteKeep").disabled = false;
+  document.getElementById("sessionDeleteConfirm").disabled = false;
+  dialog.showModal();
+  document.getElementById("sessionDeleteKeep").focus();
+}
+
+async function confirmSessionDelete() {
+  const request = sessionDeleteRequest;
+  if (!request || request.busy || !appReady || request.epoch !== analysisJobsEpoch) return;
+  request.busy = true;
+  const keep = document.getElementById("sessionDeleteKeep");
+  const confirm = document.getElementById("sessionDeleteConfirm");
+  const error = document.getElementById("sessionDeleteError");
+  keep.disabled = confirm.disabled = true;
+  error.textContent = "";
+  try {
+    const response = await apiFetch(`/api/sessions/${encodeURIComponent(request.id)}`, { method: "DELETE" });
+    if (!appReady || request.epoch !== analysisJobsEpoch || sessionDeleteRequest !== request) return;
+    if (response.status === 500) request.refreshOnClose = true;
+    if (!response.ok) throw new Error(response.status === 409 ? "ไม่สามารถลบรอบได้ขณะนี้ โปรดตรวจสอบงานวิเคราะห์หรือการตั้งค่าคลาวด์"
+      : response.status === 404 ? "ไม่พบรอบนี้ กรุณารีเฟรชประวัติ" : "ลบข้อมูลยังไม่ครบ กรุณาลองอีกครั้ง");
+    historyRequestVersion += 1;
+    document.getElementById("historyRefreshBtn").disabled = false;
+    setTextIfPresent("historyStatus", "");
+    sessionHistoryState.sessions = sessionHistoryState.sessions.filter(item => item.id !== request.id);
+    deletedAnalysisSessions.add(request.id);
+    for (const [key, job] of analysisJobs) {
+      if (job.sessionId === request.id) {
+        analysisJobs.delete(key);
+        activeSources.delete(key);
+      }
+    }
+    if (currentLab === request.id) {
+      suspendAnalysisView();
+      currentLab = currentSessionName = currentRoomName = currentCourseName = currentRecordingStart = "";
+      currentSourceType = null;
+      sessionCompleted = false;
+      setTextIfPresent("currentLabName", "");
+      setTextIfPresent("currentSessionMeta", "");
+    }
+    if (reportSessionId === request.id) {
+      reportRequestVersion += 1;
+      reportSessionId = "";
+      latestExportData = null;
+      document.getElementById("reportContent")?.classList.add("hidden");
+      document.getElementById("reportDownloadActions")?.classList.add("hidden");
+    }
+    renderAnalysisJobs();
+    document.getElementById("sessionDeleteDialog").close("deleted");
+    renderSessionHistory();
+    document.getElementById("historyTitle")?.focus({ preventScroll: true });
+  } catch (failure) {
+    if (appReady && request.epoch === analysisJobsEpoch && sessionDeleteRequest === request) error.textContent = failure.message || "ลบข้อมูลยังไม่ครบ กรุณาลองอีกครั้ง";
+  } finally {
+    if (appReady && request.epoch === analysisJobsEpoch && sessionDeleteRequest === request) {
+      request.busy = false;
+      keep.disabled = confirm.disabled = false;
+    }
+  }
+}
 
 async function showNewSessionForm() {
   await refreshAnalysisJobs();
@@ -157,13 +233,30 @@ function renderSessionHistory() {
     row.innerHTML = `
       <td class="max-w-xs"><a class="font-semibold text-blue-700 hover:underline break-words" href="#report/${encodeURIComponent(item.id)}">${escapeHtml(item.name || item.id)}</a>
         ${item.status === "cancelled" ? '<span class="ml-2 text-xs text-amber-800">หยุดก่อนจบคลิป</span>' : ""}
+        ${item.deletion_pending ? '<span class="ml-2 text-xs text-red-700">ลบข้อมูลยังไม่ครบ</span>' : ""}
         <p class="mt-1 text-xs text-gray-500 break-words">${escapeHtml(item.course_name || "ไม่ระบุวิชา")} | ${escapeHtml(item.room_name || "ไม่ระบุห้อง")}</p></td>
       <td class="whitespace-nowrap">${date ? date.toLocaleDateString("th-TH") : "-"}</td>
       <td class="whitespace-nowrap">${date ? date.toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" }) : "-"}</td>
       <td class="text-center tabular-nums">${people === null ? "-" : toWholePeople(people)}</td>
       <td class="text-right tabular-nums font-medium">${attention === null ? "-" : `${formatDecimal(attention)}%`}</td>
       <td class="whitespace-nowrap"><span>${item.source_type === "video" ? "วิดีโอ" : "เว็บแคม"}</span><p class="mt-1 text-xs text-gray-500">${item.storage === "supabase" ? "คลาวด์" : "ในเครื่อง"}</p></td>
-      <td><a href="#report/${encodeURIComponent(item.id)}" class="text-blue-700 hover:underline whitespace-nowrap" aria-label="ดูรายงาน ${escapeHtml(item.name || item.id)}">ดูรายงาน &#8594;</a></td>`;
+      <td><div class="history-actions"><a href="#report/${encodeURIComponent(item.id)}" class="text-blue-700 hover:underline whitespace-nowrap" aria-label="ดูรายงาน ${escapeHtml(item.name || item.id)}">ดูรายงาน &#8594;</a></div></td>`;
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = "history-delete";
+    action.textContent = item.deletion_pending ? "ลบอีกครั้ง" : "ลบรอบ";
+    action.setAttribute("aria-label", `${action.textContent} ${item.name || item.id}`);
+    action.disabled = item.can_delete !== true;
+    if (action.disabled) action.title = deleteBlockReason(item);
+    action.addEventListener("click", () => openSessionDelete(item, action));
+    if (action.disabled) {
+      const wrapper = document.createElement("span");
+      wrapper.tabIndex = 0;
+      wrapper.title = action.title;
+      wrapper.setAttribute("aria-label", `${action.textContent}: ${action.title}`);
+      wrapper.append(action);
+      row.querySelector(".history-actions").append(wrapper);
+    } else row.querySelector(".history-actions").append(action);
     row.addEventListener("click", (event) => {
       if (!event.target.closest("a, button") && !window.getSelection()?.toString()) {
         navigateApp(`#report/${encodeURIComponent(item.id)}`);
@@ -209,6 +302,16 @@ async function loadSessionHistory() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  const deleteDialog = document.getElementById("sessionDeleteDialog");
+  deleteDialog.addEventListener("cancel", event => { if (sessionDeleteRequest?.busy) event.preventDefault(); });
+  deleteDialog.addEventListener("close", () => {
+    const request = sessionDeleteRequest;
+    sessionDeleteRequest = null;
+    if (request?.opener?.isConnected) request.opener.focus();
+    if (request?.refreshOnClose && appReady && request.epoch === analysisJobsEpoch) loadSessionHistory();
+  });
+  document.getElementById("sessionDeleteKeep").addEventListener("click", () => { if (!sessionDeleteRequest?.busy) deleteDialog.close(); });
+  document.getElementById("sessionDeleteConfirm").addEventListener("click", confirmSessionDelete);
   document.getElementById("newSessionForm").addEventListener("submit", (event) => {
     event.preventDefault();
     startSession();
@@ -253,6 +356,9 @@ document.addEventListener("classmood:ready", async () => {
   if (initialReady) applyAppRoute();
 });
 document.addEventListener("classmood:locked", () => {
+  sessionDeleteRequest = null;
+  document.getElementById("sessionDeleteDialog")?.close();
+  deletedAnalysisSessions.clear();
   if (typeof closeVideoEvidence === "function") closeVideoEvidence();
   appReady = false;
   appRouteVersion += 1;

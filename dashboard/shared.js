@@ -1789,6 +1789,7 @@ async function setVideoSource(labId, camId, source, displayLabel = null, operati
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         source,
+        ...(operation.uploadId ? { upload_id: operation.uploadId } : {}),
         session_name: operation.name,
         room_name: operation.roomName || "ไม่ระบุ",
         course_name: operation.courseName || "ไม่ระบุ",
@@ -1926,6 +1927,7 @@ async function uploadAndUseVideo(file) {
       return;
     }
 
+    operation.uploadId = data.upload_id;
     await setVideoSource(operation.sessionId, operation.camId, data.source, data.filename, operation);
     const input = document.getElementById("videoFileInput");
     if (input && sourceOperationIsCurrent(operation)) input.value = "";

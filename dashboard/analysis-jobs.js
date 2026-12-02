@@ -225,6 +225,7 @@ async function refreshAnalysisJobs() {
       for (const [key, state] of Object.entries(sources)) {
         const match = /^(.*)\/(\d+)$/.exec(key);
         if (!match || (!state.active && !state.error) || analysisJobs.has(key)) continue;
+        if (typeof deletedAnalysisSessions !== "undefined" && deletedAnalysisSessions.has(match[1])) continue;
         const metadata = sessionHistoryState.sessions.find(item => item.id === match[1]);
         registerAnalysisJob({ sessionId: match[1], camId: Number(match[2]), name: metadata?.name || match[1],
           roomName: metadata?.room_name, courseName: metadata?.course_name,
@@ -237,6 +238,7 @@ async function refreshAnalysisJobs() {
         if (!appReady || epoch !== analysisJobsEpoch) return;
       }
       for (const job of analysisJobs.values()) {
+        if (typeof deletedAnalysisSessions !== "undefined" && deletedAnalysisSessions.has(job.sessionId)) continue;
         const metadata = sessionHistoryState.sessions.find(item => item.id === job.sessionId);
         if (metadata) Object.assign(job, { name: metadata.name || job.name, roomName: metadata.room_name,
           courseName: metadata.course_name, interval: metadata.analysis_interval_seconds,

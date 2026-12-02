@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import sqlite3
 import threading
@@ -27,10 +28,12 @@ _SESSION_METADATA_SELECT = """
         sessions.report_policy_json,
         sessions.created_at,
         sessions.ended_at,
-        sessions.status
+        sessions.status,
+        deletions.state AS deletion_state
     FROM class_sessions AS sessions
     LEFT JOIN rooms ON rooms.id = sessions.room_id
     LEFT JOIN courses ON courses.id = sessions.course_id
+    LEFT JOIN manual_session_deletions AS deletions ON deletions.session_key = session_deletion_key(sessions.id)
 """
 
 
@@ -41,6 +44,17 @@ def _utc_now():
 def _clean_text(value, fallback="", max_length=120):
     text = str(value or "").strip()
     return (text or fallback)[:max_length]
+
+
+def validate_session_id(value):
+    if (not isinstance(value, str) or not value or value != value.strip()
+            or len(value) > 160 or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        raise ValueError("Invalid analysis session ID")
+    return value
+
+
+def deletion_key(value):
+    return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
 
 
 def _parse_recording_start(value):
@@ -59,6 +73,7 @@ def _parse_recording_start(value):
 def _decode_session_metadata(row):
     result = dict(row)
     result["report_policy"] = json.loads(result.pop("report_policy_json") or "null")
+    result["deletion_pending"] = result.pop("deletion_state", None) == "pending"
     return result
 
 
@@ -71,6 +86,7 @@ class SessionDatabase:
 
     def _connect(self):
         connection = sqlite3.connect(self.path, timeout=15)
+        connection.create_function("session_deletion_key", 1, deletion_key, deterministic=True)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 15000")
@@ -196,8 +212,34 @@ class SessionDatabase:
                     ON evidence_images(session_id, captured_seconds);
                 CREATE INDEX IF NOT EXISTS idx_buckets_session_time
                     ON track_time_buckets(session_id, bucket_start_seconds);
+
+                CREATE TABLE IF NOT EXISTS video_uploads (
+                    upload_id TEXT PRIMARY KEY,
+                    owner_id TEXT NOT NULL,
+                    path_key TEXT NOT NULL UNIQUE,
+                    path TEXT NOT NULL,
+                    identity_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS manual_session_deletions (
+                    session_key TEXT PRIMARY KEY,
+                    owner_key TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
+            previous_deletion_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(session_deletions)")
+            }
+            # Only the earlier manual-delete schema belongs to this feature.
+            # The unrelated retention draft has different ownership/required fields.
+            if {"session_key", "owner_key", "state", "created_at"} <= previous_deletion_columns:
+                connection.execute(
+                    "INSERT OR IGNORE INTO manual_session_deletions(session_key, owner_key, state, created_at) "
+                    "SELECT session_key, owner_key, state, created_at FROM session_deletions"
+                )
             columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(class_sessions)")
@@ -249,10 +291,18 @@ class SessionDatabase:
         report_policy=None,
         video_source_binding=None,
     ):
-        session_id = _clean_text(session_id, max_length=160)
-        if not session_id:
-            raise ValueError("session_id is required")
+        session_id = validate_session_id(session_id)
+        owner_id = _clean_text(owner_id, max_length=64) or None
         with self._write_lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM manual_session_deletions WHERE session_key = ?",
+                                  (deletion_key(session_id),)).fetchone():
+                raise ValueError("Analysis session is not available")
+            existing = connection.execute(
+                "SELECT owner_id FROM class_sessions WHERE id = ?", (session_id,),
+            ).fetchone()
+            if existing and existing["owner_id"] != owner_id:
+                raise ValueError("Analysis session is not available")
             room_id = self._catalog_id(connection, "rooms", room_name)
             course_id = self._catalog_id(connection, "courses", course_name)
             connection.execute(
@@ -278,7 +328,7 @@ class SessionDatabase:
                 (
                     session_id,
                     _clean_text(name, session_id, 120),
-                    _clean_text(owner_id, max_length=64) or None,
+                    owner_id,
                     room_id,
                     course_id,
                     _clean_text(source_type, max_length=20),
@@ -304,12 +354,75 @@ class SessionDatabase:
                     (json.dumps(video_source_binding) if video_source_binding else None, session_id),
                 )
 
+    def register_video_upload(self, upload_id, owner_id, binding):
+        path = os.path.realpath(binding["path"])
+        with self._write_lock, self._connection() as connection:
+            connection.execute(
+                "INSERT INTO video_uploads(upload_id, owner_id, path_key, path, identity_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (upload_id, owner_id, os.path.normcase(path), path,
+                 json.dumps(binding["identity"]), _utc_now()),
+            )
+
+    def video_upload(self, *, upload_id=None, path=None):
+        if upload_id is not None:
+            query, value = "upload_id = ?", upload_id
+        elif path is not None:
+            query, value = "path_key = ?", os.path.normcase(os.path.realpath(path))
+        else:
+            return None
+        with self._connection() as connection:
+            row = connection.execute(
+                f"SELECT upload_id, owner_id, path, identity_json FROM video_uploads WHERE {query}",
+                (value,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"upload_id": row["upload_id"], "owner_id": row["owner_id"],
+                "binding": {"path": row["path"], "identity": json.loads(row["identity_json"])}}
+
     def video_source_binding(self, session_id):
         with self._connection() as connection:
             row = connection.execute(
                 "SELECT video_source_json FROM class_sessions WHERE id = ?", (session_id,),
             ).fetchone()
         return json.loads(row["video_source_json"]) if row and row["video_source_json"] else None
+
+    def deletion_record(self, session_id):
+        with self._connection() as connection:
+            row = connection.execute("SELECT * FROM manual_session_deletions WHERE session_key = ?",
+                                     (deletion_key(session_id),)).fetchone()
+        return dict(row) if row else None
+
+    def deletion_keys(self):
+        with self._connection() as connection:
+            return {row[0] for row in connection.execute("SELECT session_key FROM manual_session_deletions")}
+
+    def begin_session_deletion(self, session_id, owner_id):
+        validate_session_id(session_id)
+        with self._write_lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            previous = connection.execute("SELECT owner_key FROM manual_session_deletions WHERE session_key = ?",
+                                          (deletion_key(session_id),)).fetchone()
+            stored = connection.execute("SELECT owner_id FROM class_sessions WHERE id = ?", (session_id,)).fetchone()
+            if (previous and previous["owner_key"] != deletion_key(owner_id)) or (
+                    not previous and (stored is None or stored["owner_id"] != owner_id)):
+                raise LookupError("Analysis session not found")
+            connection.execute(
+                "INSERT OR IGNORE INTO manual_session_deletions(session_key, owner_key, state, created_at) VALUES (?, ?, 'pending', ?)",
+                (deletion_key(session_id), deletion_key(owner_id), _utc_now()),
+            )
+
+    def complete_session_deletion(self, session_id, owner_id):
+        with self._write_lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record = connection.execute("SELECT owner_key FROM manual_session_deletions WHERE session_key = ?",
+                                        (deletion_key(session_id),)).fetchone()
+            if record is None or record["owner_key"] != deletion_key(owner_id):
+                raise LookupError("Analysis session not found")
+            connection.execute("DELETE FROM class_sessions WHERE id = ?", (session_id,))
+            connection.execute("UPDATE manual_session_deletions SET state = 'complete' WHERE session_key = ?",
+                               (deletion_key(session_id),))
 
     def sync_tracking(self, session_id, tracks):
         if not tracks:

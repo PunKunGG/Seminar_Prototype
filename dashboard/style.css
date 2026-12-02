@@ -424,6 +424,9 @@ body {
   box-shadow: 0 20px 50px #0003;
 }
 .session-dialog::backdrop { background: #11182780; }
+.history-actions { display: flex; align-items: center; gap: 1rem; white-space: nowrap; }
+.history-delete { color: #b91c1c; text-decoration: underline; text-underline-offset: 2px; }
+.history-delete:disabled { color: #6b7280; cursor: not-allowed; text-decoration: none; }
 .session-dialog[open] { animation: session-dialog-enter 160ms ease-out; }
 .session-dialog[open]::backdrop { animation: session-backdrop-enter 160ms ease-out; }
 @keyframes session-dialog-enter {

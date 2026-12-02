@@ -1,5 +1,18 @@
 # Supabase setup
 
+## Current local-server workflow
+
+Keep `CLASSMOOD_ARCHIVE_ENABLED=false` (the default). Supabase Auth remains in
+use, but the Python archive adapter is not constructed and no analysis reports
+or images are read from or sent to Supabase, even if an old server key remains
+in the environment. Auth-only operation does not require applying the archive
+schema below. Existing cloud copies are not deleted by disabling the adapter.
+There is no automatic data deletion or new cloud migration in this change.
+
+The retained archive implementation is legacy opt-in: it requires both
+`CLASSMOOD_ARCHIVE_ENABLED=true` and a private server key, plus the schema below.
+This is not the approved default for using a local computer as the server.
+
 The cloud database schema is stored in `migrations/` so it can be reviewed
 and recreated without relying on the Supabase dashboard history.
 

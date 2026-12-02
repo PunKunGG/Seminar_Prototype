@@ -7,6 +7,8 @@ import os
 import sys
 import threading
 import time
+import uuid
+from contextlib import ExitStack, contextmanager
 from urllib.parse import quote
 
 import cv2
@@ -36,7 +38,7 @@ from person_tracking import (
     DEFAULT_TRANSITION_SECONDS,
     SessionTracker,
 )
-from session_database import SessionDatabase
+from session_database import SessionDatabase, validate_session_id, deletion_key
 from report_qualification import REPORT_POLICY, minimum_behavior_seconds, qualify_tracking
 from supabase_archive import ArchiveError, SupabaseArchive
 from video_sampling import (
@@ -94,6 +96,8 @@ PUBLIC_API_PATHS = frozenset({
 
 
 def _owns_local_session(session_id):
+    if session_database.deletion_record(session_id):
+        return False
     if not CONFIG.supabase_auth_enabled:
         return True
     stored = session_database.get_session(session_id)
@@ -112,18 +116,26 @@ def _no_store(response):
 @app.before_request
 def require_authenticated_api_session():
     if (
-        not CONFIG.supabase_auth_enabled
-        or request.method == "OPTIONS"
+        request.method == "OPTIONS"
         or not request.path.startswith("/api/")
         or request.path in PUBLIC_API_PATHS
     ):
         return None
-    if isinstance(session.get("auth_user"), dict):
+    if not CONFIG.supabase_auth_enabled:
+        if not _is_loopback_request():
+            return _no_store(jsonify({"error": "Local mode is limited to localhost"})), 403
+    if not CONFIG.supabase_auth_enabled or isinstance(session.get("auth_user"), dict):
         view_args = request.view_args or {}
         analysis_id = view_args.get("lab_id") or view_args.get("session_id")
         if analysis_id:
+            try:
+                validate_session_id(analysis_id)
+            except ValueError:
+                return _no_store(jsonify({"error": "Invalid analysis session ID"})), 400
+            if session_database.deletion_record(analysis_id) and request.endpoint != "delete_analysis_session":
+                return _no_store(jsonify({"error": "Analysis session not found"})), 404
             stored = session_database.get_session(analysis_id)
-            if stored and stored.get("owner_id") != session["auth_user"]["id"]:
+            if CONFIG.supabase_auth_enabled and stored and stored.get("owner_id") != session["auth_user"]["id"]:
                 return _no_store(jsonify({"error": "Analysis session not found"})), 404
         return None
     return _no_store(jsonify({"error": "Authentication required"})), 401
@@ -136,6 +148,11 @@ def public_config():
             "enabled": CONFIG.supabase_auth_enabled,
             "supabase_url": CONFIG.supabase_url,
             "publishable_key": CONFIG.supabase_publishable_key,
+        },
+        "storage": {
+            "archive_enabled": CONFIG.archive_enabled,
+            "analysis_storage": "local_and_cloud" if CONFIG.archive_enabled else "local",
+            "automatic_deletion": False,
         },
     }))
 
@@ -183,6 +200,8 @@ stats_history = {}  # {lab_id: deque of stats}
 activity_log = {}   # {lab_id: deque of activities}
 session_names = {}  # {lab_id: display name from frontend}
 state_lock = threading.RLock()
+source_start_lock = threading.Lock()
+stopping_workers = {}
 
 # 🔄 Inference cache — ป้องกัน double inference (behavior-frame + behavior ต่อ tick เดียวกัน)
 analysis_cache = {}   # { (lab_id, cam_id): {"result": dict, "ts": float} }
@@ -199,7 +218,7 @@ app.config["MAX_CONTENT_LENGTH"] = (
 session_database = SessionDatabase(CONFIG.session_database_file)
 supabase_archive = (
     SupabaseArchive(CONFIG.supabase_url, CONFIG.supabase_server_key)
-    if CONFIG.supabase_server_key else None
+    if CONFIG.archive_enabled else None
 )
 archive_states = {}
 evidence_store = EvidenceStore(
@@ -295,6 +314,8 @@ def _get_cached(lab_id, cam_id):
 
 def _set_cached(lab_id, cam_id, result):
     with state_lock:
+        if session_database.deletion_record(lab_id):
+            return
         analysis_cache[(lab_id, cam_id)] = {"result": result, "ts": time.time()}
 
 
@@ -1252,6 +1273,10 @@ def _stop_capture(lab_id, cam_id):
         analysis_thread = frame_buffers[key].get("analysis_thread")
         if analysis_thread and analysis_thread.is_alive():
             analysis_thread.join(timeout=10.0)
+        with state_lock:
+            survivors = [worker for worker in (t, analysis_thread) if worker and worker.is_alive()]
+            if survivors:
+                stopping_workers[key] = survivors
         _finalize_tracking(
             lab_id,
             cam_id,
@@ -1269,7 +1294,7 @@ def _stop_capture(lab_id, cam_id):
     with state_lock:
         source_states.pop(key, None)
         analysis_cache.pop(key, None)
-        analysis_locks.pop(key, None)
+        # Keep the lock for the round: a waiter may still be about to acquire it.
         session_trackers.pop(key, None)
         tracking_last_persisted.pop(key, None)
         stats_last_recorded.pop(key, None)
@@ -1322,7 +1347,28 @@ def _read_frame(lab_id, cam_id):
     return frame, None
 
 
+@contextmanager
+def _analysis_lease(lab_id, cam_id):
+    # Reserve the inference lock before deletion can snapshot the runtime.
+    lock = None
+    with source_start_lock:
+        if not session_database.deletion_record(lab_id):
+            lock = _get_analysis_lock(lab_id, cam_id)
+            reserved = lock.acquire(blocking=False)
+    if lock is None:
+        yield False
+        return
+    if not reserved:
+        lock.acquire()
+    try:
+        yield not bool(session_database.deletion_record(lab_id))
+    finally:
+        lock.release()
+
+
 def _get_or_analyze(lab_id, cam_id, frame=None):
+    if session_database.deletion_record(lab_id):
+        return None, False, (jsonify({"error": "Analysis session not found"}), 404)
     analysis = _get_cached(lab_id, cam_id)
     if analysis is not None:
         return analysis, False, None
@@ -1336,8 +1382,9 @@ def _get_or_analyze(lab_id, cam_id, frame=None):
     if active_buffer and active_buffer.get("analysis_thread") is not None:
         return _empty_analysis(), False, None
 
-    analysis_lock = _get_analysis_lock(lab_id, cam_id)
-    with analysis_lock:
+    with _analysis_lease(lab_id, cam_id) as available:
+        if not available:
+            return None, False, (jsonify({"error": "Analysis session not found"}), 404)
         analysis = _get_cached(lab_id, cam_id)
         if analysis is not None:
             return analysis, False, None
@@ -1378,6 +1425,8 @@ def _sampled_stream_frame(lab_id, cam_id, frame, mode):
 
 
 def _push_alert_unlocked(lab_id, alert_type, message):
+    if session_database.deletion_record(lab_id):
+        return
     _alert_id_ctr[0] += 1
     alerts_list.append({
         "id":      _alert_id_ctr[0],
@@ -1412,15 +1461,20 @@ def save_stats():
     os.makedirs(CONFIG.data_dir, exist_ok=True)
     try:
         with state_lock:
+            deleted = session_database.deletion_keys()
             payload = {
-                "stats_history": {k: list(v) for k, v in stats_history.items()},
-                "activity_log":  {k: list(v) for k, v in activity_log.items()},
-                "session_names": dict(session_names),
+                "stats_history": {k: list(v) for k, v in stats_history.items() if deletion_key(k) not in deleted},
+                "activity_log":  {k: list(v) for k, v in activity_log.items() if deletion_key(k) not in deleted},
+                "session_names": {k: v for k, v in session_names.items() if deletion_key(k) not in deleted},
             }
-            with open(CONFIG.stats_file, "w", encoding="utf-8") as f:
+            temporary = CONFIG.stats_file + ".tmp"
+            with open(temporary, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(temporary, CONFIG.stats_file)
+        return True
     except Exception as e:
         print(f"⚠️ บันทึกข้อมูลล้มเหลว: {e}")
+        return False
 
 
 def load_stats():
@@ -1430,6 +1484,9 @@ def load_stats():
     try:
         with open(CONFIG.stats_file, "r", encoding="utf-8") as f:
             data = json.load(f)
+        deleted = session_database.deletion_keys()
+        data = {key: {session_id: value for session_id, value in values.items() if deletion_key(session_id) not in deleted}
+                for key, values in data.items() if isinstance(values, dict)}
         with state_lock:
             for lab_id, items in data.get("stats_history", {}).items():
                 stats_history[lab_id] = deque(
@@ -1587,6 +1644,9 @@ def list_analysis_sessions():
                     _schedule_archive(item["id"])
         except ArchiveError:
             archive_error = "Supabase archive is unavailable"
+    for item in combined.values():
+        reason = _session_delete_block_reason(item["id"])
+        item.update({"can_delete": reason is None, "delete_block_reason": reason})
     return _no_store(jsonify({
         "sessions": sorted(
             combined.values(),
@@ -1598,6 +1658,86 @@ def list_analysis_sessions():
     }))
 
 
+def _session_delete_block_reason(session_id):
+    if CONFIG.archive_enabled or supabase_archive is not None:
+        return "cloud_archive"
+    with state_lock:
+        for key, workers in list(stopping_workers.items()):
+            alive = [worker for worker in workers if worker.is_alive()]
+            if alive:
+                stopping_workers[key] = alive
+                if key[0] == session_id:
+                    return "running"
+            else:
+                stopping_workers.pop(key, None)
+        for key, buf in frame_buffers.items():
+            if key[0] != session_id:
+                continue
+            if (buf.get("running") and not buf.get("ended")) or any(
+                    worker and worker.is_alive() for worker in (buf.get("thread"), buf.get("analysis_thread"))):
+                return "running"
+        for key in video_sources:
+            if key[0] == session_id:
+                status = source_states.get(key, {})
+                if not status.get("ended") or status.get("error"):
+                    return "running"
+        if any(key[0] == session_id and lock.locked() for key, lock in analysis_locks.items()):
+            return "running"
+    return None
+
+
+def _discard_deleted_session_state(session_id):
+    for mapping in (video_sources, source_states, frame_buffers, analysis_cache, analysis_locks,
+                    session_trackers, tracking_last_persisted, stats_last_recorded,
+                    evidence_saved_keys, evidence_event_counts, stopping_workers):
+        for key in list(mapping):
+            if key[0] == session_id:
+                mapping.pop(key, None)
+    for mapping in (stats_history, activity_log, session_names, archive_states):
+        mapping.pop(session_id, None)
+    alerts_list[:] = [alert for alert in alerts_list if alert["lab_id"] != session_id]
+
+
+@app.delete("/api/sessions/<session_id>")
+def delete_analysis_session(session_id):
+    owner_id = (session.get("auth_user") or {}).get("id") if CONFIG.supabase_auth_enabled else None
+    with source_start_lock, ExitStack() as acquired:
+        stored = session_database.get_session(session_id)
+        previous = session_database.deletion_record(session_id)
+        if (previous and previous["owner_key"] != deletion_key(owner_id)) or (
+                not previous and (stored is None or stored.get("owner_id") != owner_id)):
+            return _no_store(jsonify({"error": "Analysis session not found"})), 404
+        reason = _session_delete_block_reason(session_id)
+        if reason:
+            return _no_store(jsonify({"error": "Stop analysis before deleting" if reason == "running"
+                                     else "Deletion is available only with cloud archive disabled", "reason": reason})), 409
+        with state_lock:
+            locks = [lock for key, lock in analysis_locks.items() if key[0] == session_id]
+        for lock in locks:
+            if not lock.acquire(blocking=False):
+                return _no_store(jsonify({"error": "Analysis is still running", "reason": "running"})), 409
+            acquired.callback(lock.release)
+        stage = "journal"
+        try:
+            session_database.begin_session_deletion(session_id, owner_id)
+            stage = "evidence"
+            evidence_store.clear_session(session_id)
+            stage = "statistics"
+            with state_lock:
+                _discard_deleted_session_state(session_id)
+                if not save_stats():
+                    raise OSError("Unable to save analysis history")
+            stage = "database"
+            session_database.complete_session_deletion(session_id, owner_id)
+        except LookupError:
+            return _no_store(jsonify({"error": "Analysis session not found"})), 404
+        except Exception as error:
+            app.logger.error("Session deletion failed at %s (%s)", stage, type(error).__name__)
+            return _no_store(jsonify({"error": "Deletion could not finish. Retry deleting this round.",
+                                     "reason": "cleanup_pending"})), 500
+    return _no_store(jsonify({"ok": True, "session_id": session_id}))
+
+
 @app.route("/api/evidence/<session_id>/<path:filename>")
 def get_evidence_image(session_id, filename):
     if not CONFIG.supabase_auth_enabled:
@@ -1606,14 +1746,16 @@ def get_evidence_image(session_id, filename):
             return blocked
 
     path = evidence_store.resolve_file(session_id, filename)
+    if CONFIG.supabase_auth_enabled and not _owns_local_session(session_id):
+        path = None
     if path is not None and os.path.isfile(path):
-        return send_from_directory(
+        return _no_store(send_from_directory(
             evidence_store.session_directory(session_id),
             filename,
             mimetype="image/jpeg",
             conditional=True,
             max_age=0,
-        )
+        ))
     owner_id = (session.get("auth_user") or {}).get("id")
     if supabase_archive is not None and owner_id:
         try:
@@ -1709,6 +1851,8 @@ def record_stats(
     phone_use    = summary.get("phone_use", 0)
 
     with state_lock:
+        if session_database.deletion_record(lab_id):
+            return
         session_label = _session_label(lab_id)
         if lab_id not in stats_history:
             stats_history[lab_id] = deque(maxlen=CONFIG.max_history)
@@ -2042,22 +2186,54 @@ def upload_video():
     if not video_file or not video_file.filename:
         return jsonify({"error": "Missing video file"}), 400
 
-    target_path, path_error = _build_upload_path(video_file.filename)
+    upload_id = uuid.uuid4().hex
+    target_path, path_error = _build_upload_path(f"{upload_id}_{os.path.basename(video_file.filename)}")
     if path_error:
         return jsonify({"error": path_error}), 400
 
     os.makedirs(CONFIG.video_upload_dir, exist_ok=True)
+    created = False
     try:
-        video_file.save(target_path)
+        with open(target_path, "xb") as output:
+            created = True
+            video_file.save(output)
+        session_database.register_video_upload(
+            upload_id, _video_upload_owner(), bind_video_source(target_path),
+        )
     except Exception as e:
+        if created:
+            os.remove(target_path)
         return jsonify({"error": f"Unable to save video: {e}"}), 500
 
     return jsonify({
         "ok": True,
         "filename": os.path.basename(target_path),
         "source": target_path,
+        "upload_id": upload_id,
         "max_upload_mb": CONFIG.max_video_upload_mb,
     })
+
+
+def _video_upload_owner():
+    return (session.get("auth_user") or {}).get("id") if CONFIG.supabase_auth_enabled else "__local__"
+
+
+def _authorized_video_source(source, upload_id=None):
+    upload = session_database.video_upload(upload_id=upload_id) if upload_id is not None else session_database.video_upload(path=source)
+    if upload is None:
+        if CONFIG.supabase_auth_enabled or upload_id is not None:
+            return None, "Video upload is not available"
+        return bind_video_source(source), None
+    if upload["owner_id"] != _video_upload_owner():
+        return None, "Video upload is not available"
+    binding = upload["binding"]
+    if os.path.normcase(binding["path"]) != os.path.normcase(os.path.realpath(source)):
+        return None, "Video upload is not available"
+    handle, reason = open_bound_video(binding, CONFIG.video_source_dirs, allow_any_path=CONFIG.allow_any_video_path)
+    if handle is None:
+        return None, "Video upload is not available"
+    handle.close()
+    return binding, None
 
 
 @app.route("/api/sources", methods=["GET"])
@@ -2113,11 +2289,27 @@ def set_source(lab_id, cam_id):
     blocked = _require_local_source_access()
     if blocked:
         return blocked
+    try:
+        validate_session_id(lab_id)
+    except ValueError:
+        return jsonify({"error": "Invalid analysis session ID"}), 400
+
+    with source_start_lock:
+        return _set_source_for_owner(lab_id, cam_id)
+
+
+def _set_source_for_owner(lab_id, cam_id):
+    if session_database.deletion_record(lab_id):
+        return jsonify({"error": "Analysis session not found"}), 404
 
     body = request.get_json(force=True, silent=True) or {}
     source = body.get("source")
     if source is None:
         return jsonify({"error": "Missing 'source' field"}), 400
+    upload_id = body.get("upload_id")
+    if upload_id is not None and (not isinstance(upload_id, str) or len(upload_id) != 32
+                                  or any(char not in "0123456789abcdef" for char in upload_id)):
+        return jsonify({"error": "Video upload is not available"}), 404
     try:
         analysis_interval = int(body.get("analysis_interval_seconds", 30))
     except (TypeError, ValueError):
@@ -2141,8 +2333,6 @@ def set_source(lab_id, cam_id):
             remote_owner = None
         if remote_owner is not None:
             return jsonify({"error": "Create a new analysis round"}), 409
-    _set_session_name(lab_id, body.get("session_name"))
-
     source, source_error = _normalize_video_source(source)
     if source_error:
         return jsonify({"error": source_error}), 400
@@ -2155,6 +2345,13 @@ def set_source(lab_id, cam_id):
             return jsonify({
                 "error": "Video recording date and time with timezone is required",
             }), 400
+        binding, source_error = _authorized_video_source(source, upload_id)
+        if source_error:
+            return jsonify({"error": source_error}), 404
+    else:
+        if upload_id is not None:
+            return jsonify({"error": "Video upload is not available"}), 404
+        binding = None
 
     # ตรวจสอบก่อนว่าเปิดได้จริง — คืน error ทันทีถ้าไม่ได้
     test_cap = cv2.VideoCapture(source)
@@ -2167,9 +2364,9 @@ def set_source(lab_id, cam_id):
     metadata["report_policy"] = dict(REPORT_POLICY)
     test_cap.release()
 
+    _set_session_name(lab_id, body.get("session_name"))
     _stop_capture(lab_id, cam_id)
     try:
-        evidence_store.clear_session(lab_id)
         session_database.upsert_session(
             lab_id,
             name=_session_label(lab_id),
@@ -2188,8 +2385,9 @@ def set_source(lab_id, cam_id):
             ),
             reset_tracking=True,
             report_policy=REPORT_POLICY,
-            video_source_binding=bind_video_source(source) if isinstance(source, str) else None,
+            video_source_binding=binding,
         )
+        evidence_store.clear_session(lab_id)
     except Exception as error:
         return jsonify({
             "error": f"Unable to create analysis session: {error}",
@@ -2226,7 +2424,11 @@ def delete_source(lab_id, cam_id):
     if blocked:
         return blocked
 
-    _stop_capture(lab_id, cam_id)
+    with source_start_lock:
+        stored = session_database.get_session(lab_id)
+        if stored is None or not _owns_local_session(lab_id):
+            return _no_store(jsonify({"error": "Analysis session not found"})), 404
+        _stop_capture(lab_id, cam_id)
     return jsonify({"ok": True})
 
 

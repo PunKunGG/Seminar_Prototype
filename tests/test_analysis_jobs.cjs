@@ -80,6 +80,19 @@ test("starting a round keeps every unread terminal notice and only prunes acknow
   }
 });
 
+test("a source snapshot predating deletion cannot rediscover the deleted job", async () => {
+  const f = fixture();
+  let resolve;
+  f.context.apiFetch = () => new Promise(finish => { resolve = finish; });
+  f.job();
+  const pending = f.run("refreshAnalysisJobs()");
+  f.run("deletedAnalysisSessions.add('round'); analysisJobs.delete('round/1'); activeSources.delete('round/1')");
+  resolve({ ok: true, json: async () => ({ 'round/1': { active: true, source_type: 'video' } }) });
+  await pending;
+  assert.equal(f.run("analysisJobs.has('round/1')"), false);
+  assert.equal(f.run("activeSources.has('round/1')"), false);
+});
+
 test("same-account ready events refresh data without closing a draft or reloading a report", async () => {
   const f = fixture();
   f.context.routeCalls = 0;
@@ -424,11 +437,12 @@ test("upload completion uses its original round metadata after navigation", asyn
   const upload = f.run("uploadAndUseVideo({})");
   assert.equal(f.run("analysisJobBlocksCreation()"), true);
   f.run("appView='history';currentLab='different';currentCourseName='Changed';currentAnalysisInterval=60");
-  finishUpload({ ok: true, headers: { get: () => "application/json" }, json: async () => ({ ok: true, source: "clip.mp4", filename: "clip.mp4" }) });
+  finishUpload({ ok: true, headers: { get: () => "application/json" }, json: async () => ({ ok: true, source: "clip.mp4", filename: "clip.mp4", upload_id: "a".repeat(32) }) });
   await upload;
   const post = f.calls.find(call => call.url === "/api/sources/round/1");
   assert.equal(JSON.parse(post.body).course_name, "AI");
   assert.equal(JSON.parse(post.body).analysis_interval_seconds, 30);
+  assert.equal(JSON.parse(post.body).upload_id, "a".repeat(32));
   assert.equal(f.run("analysisJobs.has('round/1')"), true);
   assert.equal(f.run("currentLab"), "different");
 });

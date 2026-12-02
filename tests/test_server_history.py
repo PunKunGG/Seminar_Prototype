@@ -1,7 +1,10 @@
 import os
+import io
 import sys
 import tempfile
 import types
+import threading
+from contextlib import closing
 import unittest
 from datetime import datetime, timezone
 from dataclasses import replace
@@ -43,6 +46,7 @@ class SessionApiTests(unittest.TestCase):
         app_config.CONFIG = app_config.load_config(cls.directory.name, {
             "SUPABASE_URL": "https://example.supabase.co",
             "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_test",
+            "SUPABASE_SECRET_KEY": "sb_secret_ignored_in_local_mode",
             "CLASSMOOD_DATABASE_PATH": os.path.join(cls.directory.name, "data", "db.sqlite"),
         })
         analyzer = types.ModuleType("behavior_analyzer")
@@ -277,6 +281,523 @@ class SessionApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 404)
 
+    def test_public_storage_config_reports_local_without_disclosing_keys(self):
+        config = replace(self.server.CONFIG, archive_enabled=False,
+                         supabase_server_key="synthetic-server-secret")
+        with patch.object(self.server, "CONFIG", config):
+            response = self.client.get("/api/config")
+        self.assertEqual(response.json["storage"], {
+            "archive_enabled": False, "analysis_storage": "local", "automatic_deletion": False,
+        })
+        self.assertNotIn("synthetic-server-secret", response.get_data(as_text=True))
+
+    def test_local_profile_does_not_construct_or_schedule_a_cloud_archive(self):
+        self.assertFalse(self.server.CONFIG.archive_enabled)
+        self.assertTrue(self.server.CONFIG.supabase_server_key)
+        self.assertIsNone(self.server.supabase_archive)
+        with patch.object(self.server.threading, "Thread") as worker:
+            self.server._schedule_archive("owned")
+            response = self.client.get("/api/sessions")
+            report = self.client.get("/api/export/owned")
+            worker.assert_not_called()
+        self.assertFalse(response.json["archive_enabled"])
+        self.assertEqual(report.status_code, 200)
+
+    def test_no_auth_local_mode_never_exposes_api_to_remote_clients(self):
+        config = replace(self.server.CONFIG, supabase_auth_enabled=False,
+                         allow_remote_source_control=True)
+        with patch.object(self.server, "CONFIG", config):
+            for route in ("/api/sessions", "/api/export/owned", "/api/stats/owned", "/api/alerts"):
+                response = self.client.get(route, environ_overrides={"REMOTE_ADDR": "203.0.113.10"})
+                self.assertEqual(response.status_code, 403)
+
+    def test_local_images_require_a_known_owner_and_disable_browser_storage(self):
+        folder = self.server.evidence_store.session_directory("owned")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "photo.jpg")
+        with open(path, "wb") as output:
+            output.write(b"synthetic-image")
+        self.addCleanup(os.remove, path)
+        with self.client.get("/api/evidence/owned/photo.jpg") as response:
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+        orphan_folder = self.server.evidence_store.session_directory("orphan-photo-test")
+        os.makedirs(orphan_folder, exist_ok=True)
+        orphan_path = os.path.join(orphan_folder, "photo.jpg")
+        with open(orphan_path, "wb") as output:
+            output.write(b"unowned-image")
+        self.addCleanup(os.remove, orphan_path)
+        self.assertEqual(self.client.get("/api/evidence/orphan-photo-test/photo.jpg").status_code, 404)
+
+    def _upload_video(self, content=b"synthetic-video-only"):
+        response = self.client.post("/api/videos", data={
+            "video": (io.BytesIO(content), "test-video.mp4"),
+        }, content_type="multipart/form-data")
+        self.assertEqual(response.status_code, 200)
+        path = response.json["source"]
+
+        def cleanup():
+            with self.server.session_database._connection() as connection:
+                connection.execute("DELETE FROM video_uploads WHERE upload_id = ?", (response.json["upload_id"],))
+            if os.path.exists(path):
+                os.remove(path)
+        self.addCleanup(cleanup)
+        return response.json
+
+    def test_video_upload_cannot_be_started_by_another_account_even_with_its_path_and_id(self):
+        uploaded = self._upload_video()
+        with self.client.session_transaction() as browser_session:
+            browser_session["auth_user"] = {"id": "teacher-b"}
+        with (
+            patch.object(sys.modules["cv2"], "VideoCapture", create=True) as capture,
+            patch.object(self.server, "_start_capture") as start,
+        ):
+            for extra in ({}, {"upload_id": uploaded["upload_id"]}):
+                response = self.client.post("/api/sources/foreign-file-test/1", json={
+                    "source": uploaded["source"], "recording_start": "2026-12-02T09:00:00+07:00", **extra,
+                })
+                self.assertEqual(response.status_code, 404)
+            capture.assert_not_called()
+            start.assert_not_called()
+        self.assertIsNone(self.server.session_database.get_session("foreign-file-test"))
+
+    def test_owned_upload_starts_and_binding_survives_database_reopen(self):
+        from session_database import SessionDatabase
+
+        uploaded = self._upload_video()
+        cv2 = sys.modules["cv2"]
+        with (
+            patch.object(cv2, "VideoCapture", create=True) as capture,
+            patch.object(self.server, "_probe_source", return_value={}),
+            patch.object(self.server, "_stop_capture"),
+            patch.object(self.server, "_start_capture", return_value={}),
+        ):
+            capture.return_value.isOpened.return_value = True
+            response = self.client.post("/api/sources/owned-upload-test/1", json={
+                "source": uploaded["source"], "upload_id": uploaded["upload_id"],
+                "recording_start": "2026-12-02T09:00:00+07:00",
+            })
+        self.addCleanup(self._delete_test_session, "owned-upload-test")
+        self.assertEqual(response.status_code, 200)
+        database = SessionDatabase(self.server.session_database.path)
+        self.assertEqual(database.video_upload(upload_id=uploaded["upload_id"])["owner_id"], "teacher-a")
+        self.assertEqual(database.video_source_binding("owned-upload-test"),
+                         database.video_upload(path=uploaded["source"])["binding"])
+        with self.client.get("/api/sessions/owned-upload-test/video", headers={"Range": "bytes=0-8"}) as video:
+            self.assertEqual(video.status_code, 206)
+            self.assertEqual(video.data, b"synthetic")
+
+    def test_unregistered_or_changed_upload_is_rejected_before_capture(self):
+        uploaded = self._upload_video()
+        unregistered = os.path.join(self.server.CONFIG.video_upload_dir, "unregistered.mp4")
+        with open(unregistered, "wb") as output:
+            output.write(b"legacy-source")
+        self.addCleanup(os.remove, unregistered)
+        with open(uploaded["source"], "wb") as output:
+            output.write(b"replaced-source-is-different")
+        with patch.object(sys.modules["cv2"], "VideoCapture", create=True) as capture:
+            for source in (unregistered, uploaded["source"]):
+                response = self.client.post("/api/sources/unavailable-upload-test/1", json={
+                    "source": source, "recording_start": "2026-12-02T09:00:00+07:00",
+                })
+                self.assertEqual(response.status_code, 404)
+            capture.assert_not_called()
+        self.assertIsNone(self.server.session_database.get_session("unavailable-upload-test"))
+
+    def test_upload_collision_does_not_overwrite_or_delete_existing_file(self):
+        path = os.path.join(self.directory.name, "collision.mp4")
+        with open(path, "wb") as output:
+            output.write(b"original")
+        self.addCleanup(os.remove, path)
+        with patch.object(self.server, "_build_upload_path", return_value=(path, None)):
+            response = self.client.post("/api/videos", data={
+                "video": (io.BytesIO(b"replacement"), "collision.mp4"),
+            }, content_type="multipart/form-data")
+        self.assertEqual(response.status_code, 500)
+        with open(path, "rb") as stored:
+            self.assertEqual(stored.read(), b"original")
+
+    def test_failed_upload_registration_removes_only_its_new_file(self):
+        path = os.path.join(self.directory.name, "failed-upload.mp4")
+        with (
+            patch.object(self.server, "_build_upload_path", return_value=(path, None)),
+            patch.object(self.server.session_database, "register_video_upload", side_effect=OSError("synthetic failure")),
+        ):
+            response = self.client.post("/api/videos", data={
+                "video": (io.BytesIO(b"synthetic"), "test.mp4"),
+            }, content_type="multipart/form-data")
+        self.assertEqual(response.status_code, 500)
+        self.assertFalse(os.path.exists(path))
+
+    def test_owned_upload_supports_source_only_clients_but_not_unknown_upload_ids(self):
+        uploaded = self._upload_video()
+        with (
+            patch.object(sys.modules["cv2"], "VideoCapture", create=True) as capture,
+            patch.object(self.server, "_probe_source", return_value={}),
+            patch.object(self.server, "_stop_capture"),
+            patch.object(self.server, "_start_capture", return_value={}),
+        ):
+            capture.return_value.isOpened.return_value = True
+            for extra in ({"upload_id": "f" * 32}, {"upload_id": []}, {"upload_id": "bad"}):
+                response = self.client.post("/api/sources/invalid-upload-test/1", json={
+                    "source": uploaded["source"], "recording_start": "2026-12-02T09:00:00+07:00", **extra,
+                })
+                self.assertEqual(response.status_code, 404)
+            capture.assert_not_called()
+            response = self.client.post("/api/sources/legacy-client-test/1", json={
+                "source": uploaded["source"], "recording_start": "2026-12-02T09:00:00+07:00",
+            })
+        self.addCleanup(self._delete_test_session, "legacy-client-test")
+        self.assertEqual(response.status_code, 200)
+
+    def test_noncanonical_session_ids_cannot_bypass_owner_check(self):
+        for session_id in (" owned", "owned ", "owned" + "x" * 160):
+            response = self.client.post(f"/api/sources/{session_id}/1", json={"source": 0})
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.server.session_database.get_session("owned")["owner_id"], "teacher-a")
+
+    def test_delete_rechecks_owner_after_waiting_for_a_competing_source_start(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        session_id = "delete-owner-race"
+        database = self.server.session_database
+        admitted = threading.Event()
+        lookup = database.get_session
+        other = self.server.app.test_client()
+        with other.session_transaction() as browser_session:
+            browser_session["auth_user"] = {"id": "teacher-b"}
+
+        def before_start(value):
+            result = lookup(value)
+            if value == session_id and result is None:
+                admitted.set()
+            return result
+
+        key = (session_id, 1)
+        with (
+            patch.object(database, "get_session", side_effect=before_start),
+            patch.object(self.server, "_stop_capture") as stop,
+            patch.dict(self.server.video_sources, {key: "owned-source"}),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            with self.server.source_start_lock:
+                pending = pool.submit(other.delete, f"/api/sources/{session_id}/1")
+                self.assertTrue(admitted.wait(timeout=5))
+                database.upsert_session(session_id, name="Concurrent", owner_id="teacher-a",
+                                        room_name="Lab", course_name="AI", source_type="video", source_label="test.mp4")
+                self.addCleanup(self._delete_test_session, session_id)
+            response = pending.result(timeout=5)
+            self.assertEqual(response.status_code, 404)
+            self.assertEqual(self.server.video_sources[key], "owned-source")
+            stop.assert_not_called()
+        self.assertEqual(lookup(session_id)["owner_id"], "teacher-a")
+
+    def test_owner_can_retry_stop_but_unknown_rounds_are_not_stoppable(self):
+        with patch.object(self.server, "_stop_capture") as stop:
+            self.assertEqual(self.client.delete("/api/sources/owned/1").status_code, 200)
+            self.assertEqual(self.client.delete("/api/sources/owned/1").status_code, 200)
+            self.assertEqual(self.client.delete("/api/sources/unknown-stop/1").status_code, 404)
+            self.assertEqual(self.client.delete("/api/sources/foreign/1").status_code, 404)
+            self.assertEqual(stop.call_count, 2)
+
+    def _deletion_round(self, session_id, owner="teacher-a"):
+        database = self.server.session_database
+        database.upsert_session(session_id, name=session_id, owner_id=owner,
+                                room_name="Lab", course_name="AI", source_type="video", source_label="shared.mp4")
+        self.addCleanup(self._delete_test_session, session_id)
+        return database
+
+    def test_manual_delete_api_upgrades_a_database_with_the_retention_draft_table(self):
+        import sqlite3
+        from session_database import SessionDatabase
+
+        path = os.path.join(self.directory.name, "retention-draft-upgrade.db")
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute("""CREATE TABLE session_deletions (
+                session_key TEXT PRIMARY KEY, session_id TEXT UNIQUE, owner_id TEXT, created_at TEXT,
+                expires_at TEXT, retention_eligible INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'pending', requested_at TEXT NOT NULL, verified_at TEXT
+            )""")
+        database = SessionDatabase(path)
+        database.upsert_session("upgrade-delete-test", name="Upgrade test", owner_id="teacher-a", room_name="Lab",
+                                course_name="AI", source_type="video", source_label="test.mp4")
+        with patch.object(self.server, "session_database", database):
+            response = self.client.delete("/api/sessions/upgrade-delete-test")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.client.get("/api/export/upgrade-delete-test").status_code, 404)
+        self.assertEqual(database.deletion_record("upgrade-delete-test")["state"], "complete")
+        with closing(sqlite3.connect(path)) as connection, connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM session_deletions").fetchone()[0], 0)
+
+    def test_deleting_round_removes_local_results_and_images_but_keeps_source_video(self):
+        from video_evidence import bind_video_source
+        from session_database import deletion_key
+
+        session_id = "manual-delete-complete"
+        database = self._deletion_round(session_id)
+        source = os.path.join(self.directory.name, "retained-source.mp4")
+        with open(source, "wb") as output:
+            output.write(b"retained-source")
+        self.addCleanup(os.remove, source)
+        database.upsert_session(session_id, name=session_id, owner_id="teacher-a", room_name="Lab", course_name="AI",
+                                source_type="video", source_label="shared.mp4", video_source_binding=bind_video_source(source))
+        folder = self.server.evidence_store.session_directory(session_id)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "portrait.jpg"), "wb") as output:
+            output.write(b"synthetic-image")
+        database.sync_tracking(session_id, [{"track_id": 1, "first_seen_seconds": 0, "last_seen_seconds": 1,
+                                            "visible_seconds": 1, "attention_rate": 100, "current_behavior": "attentive",
+                                            "behavior_seconds": {}, "event_counts": {}, "active": False,
+                                            "events": [{"event_index": 1, "behavior": "attentive", "start_seconds": 0,
+                                                        "end_seconds": 1, "duration_seconds": 1, "avg_confidence": 90,
+                                                        "observed_segments": [[0, 1, 1]]}],
+                                            "buckets": [{"bucket_start_seconds": 0, "visible_seconds": 1,
+                                                         "behavior_seconds": {}, "event_counts": {}}]}])
+        database.add_evidence(session_id, track_id=1, evidence_key="reference", event_index=None, kind="reference",
+                              behavior="attentive", captured_seconds=0, filename="portrait.jpg", width=1, height=1, file_size=15)
+        database.finish_session(session_id)
+        self.server.stats_history[session_id] = [{"time": "09:00", "attention_rate": 100, "total_people": 1, "summary": {}}]
+        self.server.activity_log[session_id] = [{"message": "synthetic"}]
+        self.server.session_names[session_id] = "Synthetic delete test"
+        response = self.client.delete(f"/api/sessions/{session_id}")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(database.get_session(session_id))
+        self.assertFalse(os.path.exists(folder))
+        self.assertTrue(os.path.exists(source))
+        self.assertNotIn(session_id, self.server.stats_history)
+        with database._connection() as connection:
+            for table in ("session_tracks", "behavior_events", "track_time_buckets", "evidence_images"):
+                self.assertEqual(connection.execute(f"SELECT COUNT(*) FROM {table} WHERE session_id = ?", (session_id,)).fetchone()[0], 0)
+        for route in (f"/api/export/{session_id}", f"/api/stats/{session_id}", f"/api/sessions/{session_id}/tracks",
+                      f"/api/evidence/{session_id}/portrait.jpg", f"/api/sessions/{session_id}/video"):
+            self.assertEqual(self.client.get(route).status_code, 404)
+        self.assertEqual(self.client.post(f"/api/sources/{session_id}/1", json={"source": 0}).status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 200)
+        record = database.deletion_record(session_id)
+        self.assertEqual(record["state"], "complete")
+        self.assertEqual(record["session_key"], deletion_key(session_id))
+        self.assertNotIn(session_id, str(record))
+        self.assertEqual(database.get_session("foreign")["owner_id"], "teacher-b")
+
+    def test_delete_rejects_foreign_unknown_and_live_or_detached_workers(self):
+        session_id = "manual-delete-running"
+        self._deletion_round(session_id)
+        self.assertEqual(self.client.delete("/api/sessions/foreign").status_code, 404)
+        self.assertEqual(self.client.delete("/api/sessions/missing-delete").status_code, 404)
+        with patch.dict(self.server.frame_buffers, {(session_id, 1): {"running": True}}):
+            self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 409)
+            listing = self.client.get("/api/sessions").json["sessions"]
+            self.assertFalse(next(item for item in listing if item["id"] == session_id)["can_delete"])
+        worker = types.SimpleNamespace(is_alive=lambda: True)
+        with patch.dict(self.server.stopping_workers, {(session_id, 1): [worker]}):
+            self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 409)
+        # An SQLite active flag without an actual worker must remain removable.
+        self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 200)
+
+    def test_failed_cleanup_is_denied_and_retryable_without_affecting_other_rounds(self):
+        session_id = "manual-delete-retry"
+        database = self._deletion_round(session_id)
+        with patch.object(self.server.evidence_store, "clear_session", side_effect=OSError("synthetic file lock")):
+            response = self.client.delete(f"/api/sessions/{session_id}")
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(database.deletion_record(session_id)["state"], "pending")
+        self.assertEqual(self.client.get(f"/api/export/{session_id}").status_code, 404)
+        item = next(item for item in self.client.get("/api/sessions").json["sessions"] if item["id"] == session_id)
+        self.assertTrue(item["deletion_pending"])
+        self.assertTrue(item["can_delete"])
+        with self.client.session_transaction() as browser_session:
+            browser_session["auth_user"] = {"id": "teacher-b"}
+        self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 404)
+        self.setUp()
+        self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 200)
+
+    def test_delete_requires_successful_stats_persistence_and_blocks_cloud_archive(self):
+        session_id = "manual-delete-save"
+        database = self._deletion_round(session_id)
+        with patch.object(self.server, "save_stats", return_value=False):
+            self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 500)
+        self.assertEqual(database.deletion_record(session_id)["state"], "pending")
+        self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 200)
+        other = "manual-delete-cloud"
+        self._deletion_round(other)
+        with patch.object(self.server, "CONFIG", replace(self.server.CONFIG, archive_enabled=True)):
+            self.assertEqual(self.client.delete(f"/api/sessions/{other}").status_code, 409)
+        self.assertIsNone(database.deletion_record(other))
+
+    def test_deleted_round_cannot_reappear_from_stale_stats_or_reused_id(self):
+        import json
+
+        session_id = "manual-delete-restart"
+        database = self._deletion_round(session_id)
+        self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 200)
+        with self.assertRaises(ValueError):
+            database.upsert_session(session_id, name="reuse", owner_id="teacher-a", room_name="Lab", course_name="AI",
+                                    source_type="webcam", source_label="Webcam 0")
+        self.server.stats_history[session_id] = [{"time": "stale"}]
+        self.server.save_stats()
+        with open(self.server.CONFIG.stats_file, encoding="utf-8") as source:
+            self.assertNotIn(session_id, json.load(source)["stats_history"])
+        with open(self.server.CONFIG.stats_file, "w", encoding="utf-8") as output:
+            json.dump({"stats_history": {session_id: [{"time": "stale"}]}}, output)
+        self.server.stats_history.pop(session_id, None)
+        self.server.load_stats()
+        self.assertNotIn(session_id, self.server.stats_history)
+
+    def test_delete_reserves_state_before_a_new_inference_lock_can_start(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        session_id = "manual-delete-inference-race"
+        database = self._deletion_round(session_id)
+        attempting = threading.Event()
+        begin = database.begin_session_deletion
+        requests = []
+
+        def analyze():
+            with self.server.app.test_request_context():
+                return self.server._get_or_analyze(session_id, 1, frame=object())
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def claim(*args):
+                requests.append(pool.submit(analyze))
+                self.assertTrue(attempting.wait(timeout=5))
+                return begin(*args)
+
+            with (
+                patch.object(database, "begin_session_deletion", side_effect=claim),
+                patch.object(self.server, "_get_cached", side_effect=lambda *args: attempting.set()),
+                patch.object(self.server, "_analyze_frame_with_context") as inference,
+            ):
+                response = self.client.delete(f"/api/sessions/{session_id}")
+                self.assertEqual(response.status_code, 200)
+                result = requests[0].result(timeout=5)
+                self.assertEqual(result[2][1], 404)
+                inference.assert_not_called()
+        self.assertNotIn((session_id, 1), self.server.analysis_cache)
+
+    def test_stop_cannot_detach_a_live_request_inference_lock_before_delete(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        session_id = "manual-delete-live-inference"
+        self._deletion_round(session_id)
+        entered, release = threading.Event(), threading.Event()
+
+        def inference(*args):
+            entered.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("Test inference was not released")
+            return {"summary": {}, "total_people": 0, "attention_rate": 0}
+
+        def analyze():
+            with self.server.app.test_request_context():
+                return self.server._get_or_analyze(session_id, 1, frame=object())
+
+        with (
+            patch.object(self.server, "_get_cached", return_value=None),
+            patch.object(self.server, "_analyze_frame_with_context", side_effect=inference),
+            patch.object(self.server, "_apply_tracking", side_effect=lambda lab, cam, analysis, *args: analysis),
+            patch.object(self.server, "_maybe_record_realtime_stats"),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            task = pool.submit(analyze)
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 409)
+                self.assertEqual(self.client.delete(f"/api/sources/{session_id}/1").status_code, 200)
+                self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 409)
+            finally:
+                release.set()
+            self.assertIsNone(task.result(timeout=5)[2])
+        self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 200)
+        self.server._set_cached(session_id, 1, {"stale": True})
+        self.assertNotIn((session_id, 1), self.server.analysis_cache)
+
+    def test_workers_surviving_stop_timeout_remain_protected_until_they_exit(self):
+        session_id = "manual-delete-stop-timeout"
+        self._deletion_round(session_id)
+        alive = [True]
+        worker = types.SimpleNamespace(is_alive=lambda: alive[0], join=lambda timeout: None)
+        key = (session_id, 1)
+        with (
+            patch.dict(self.server.frame_buffers, {key: {"running": True, "thread": worker}}),
+            patch.dict(self.server.video_sources, {key: "synthetic.mp4"}),
+            patch.object(self.server, "_finalize_tracking"),
+        ):
+            self.server._stop_capture(session_id, 1)
+            self.assertNotIn(key, self.server.frame_buffers)
+            self.assertIn(worker, self.server.stopping_workers[key])
+            self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 409)
+            alive[0] = False
+            self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 200)
+
+    def test_stop_keeps_an_unlocked_inference_lock_with_a_waiter(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        session_id = "manual-delete-waiter"
+        self._deletion_round(session_id)
+        waiting, enter_wait, entered, finish = (threading.Event() for _ in range(4))
+        underlying = threading.Lock()
+        underlying.acquire()
+
+        class WaitingLock:
+            def acquire(self, blocking=True):
+                if blocking:
+                    waiting.set()
+                    if not enter_wait.wait(timeout=5):
+                        raise TimeoutError("Test waiter not released")
+                return underlying.acquire(blocking=blocking)
+
+            def release(self):
+                underlying.release()
+
+            def locked(self):
+                return underlying.locked()
+
+        lock = WaitingLock()
+        key = (session_id, 1)
+
+        def inference(*args):
+            entered.set()
+            if not finish.wait(timeout=5):
+                raise TimeoutError("Test inference not released")
+            return {"summary": {}, "total_people": 0, "attention_rate": 0}
+
+        def analyze():
+            with self.server.app.test_request_context():
+                return self.server._get_or_analyze(session_id, 1, frame=object())
+
+        with (
+            patch.dict(self.server.analysis_locks, {key: lock}),
+            patch.object(self.server, "_get_cached", return_value=None),
+            patch.object(self.server, "_analyze_frame_with_context", side_effect=inference),
+            patch.object(self.server, "_apply_tracking", side_effect=lambda lab, cam, analysis, *args: analysis),
+            patch.object(self.server, "_maybe_record_realtime_stats"),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            task = pool.submit(analyze)
+            try:
+                self.assertTrue(waiting.wait(timeout=5))
+                underlying.release()
+                self.assertEqual(self.client.delete(f"/api/sources/{session_id}/1").status_code, 200)
+                self.assertIs(self.server.analysis_locks[key], lock)
+                enter_wait.set()
+                self.assertTrue(entered.wait(timeout=5))
+                self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 409)
+            finally:
+                enter_wait.set()
+                finish.set()
+            self.assertIsNone(task.result(timeout=5)[2])
+
+    def test_evidence_alias_is_never_followed_during_manual_deletion(self):
+        session_id = "manual-delete-alias"
+        self._deletion_round(session_id)
+        folder = self.server.evidence_store.session_directory(session_id)
+        realpath = os.path.realpath
+        with patch("evidence_store.os.path.realpath", side_effect=lambda path: os.path.join(self.directory.name, "outside")
+                   if path == folder else realpath(path)):
+            self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 500)
+        self.assertEqual(self.server.session_database.deletion_record(session_id)["state"], "pending")
+        self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 200)
+
     def test_video_range_authorization_and_report_availability(self):
         from video_evidence import bind_video_source
 
@@ -444,6 +965,7 @@ class SessionApiTests(unittest.TestCase):
         with (
             patch.object(self.server, "_normalize_video_source", return_value=("clip.mp4", None)),
             patch.object(self.server, "bind_video_source", return_value={"path": "clip.mp4", "identity": {}}),
+            patch.object(self.server, "_authorized_video_source", return_value=({"path": "clip.mp4", "identity": {}}, None)),
             patch.object(self.server, "_stop_capture"),
             patch.object(self.server, "_start_capture", return_value={}),
             patch.object(cv2, "VideoCapture", return_value=Capture(), create=True),

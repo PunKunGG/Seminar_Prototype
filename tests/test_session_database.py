@@ -3,8 +3,10 @@ import math
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime
+from contextlib import closing
 from unittest.mock import patch
 
 
@@ -12,7 +14,7 @@ BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bac
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-from session_database import SessionDatabase
+from session_database import SessionDatabase, deletion_key
 from report_qualification import REPORT_POLICY_V2 as REPORT_POLICY, REPORT_POLICY as CURRENT_REPORT_POLICY, qualify_tracking
 
 
@@ -66,6 +68,98 @@ class SessionHistoryTests(unittest.TestCase):
             ["first"],
         )
         self.assertEqual(database.get_session("first")["analysis_interval_seconds"], 30)
+
+    def test_manual_delete_coexists_with_the_old_retention_draft_schema(self):
+        with closing(sqlite3.connect(self.path)) as connection, connection:
+            connection.execute("""CREATE TABLE session_deletions (
+                session_key TEXT PRIMARY KEY, session_id TEXT UNIQUE, owner_id TEXT, created_at TEXT,
+                expires_at TEXT, retention_eligible INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'pending', requested_at TEXT NOT NULL, verified_at TEXT
+            )""")
+            connection.execute("INSERT INTO session_deletions(session_key, session_id, owner_id, requested_at) VALUES (?, ?, ?, ?)",
+                               (deletion_key("retention-only"), "retention-only", "teacher-b", "2026-12-02"))
+        database = SessionDatabase(self.path)
+        self.make_session(database, "manual", "teacher-a")
+        self.make_session(database, "keep", "teacher-a")
+        database.begin_session_deletion("manual", "teacher-a")
+        self.assertTrue(database.get_session("manual")["deletion_pending"])
+        database.complete_session_deletion("manual", "teacher-a")
+        self.assertIsNone(database.get_session("manual"))
+        self.assertIsNotNone(database.get_session("keep"))
+        with closing(sqlite3.connect(self.path)) as connection, connection:
+            self.assertEqual(connection.execute("SELECT session_id, owner_id FROM session_deletions").fetchall(),
+                             [("retention-only", "teacher-b")])
+            self.assertNotIn("owner_key", {row[1] for row in connection.execute("PRAGMA table_info(session_deletions)")})
+        self.assertEqual(SessionDatabase(self.path).deletion_record("manual")["state"], "complete")
+
+    def test_prior_manual_delete_records_migrate_once_without_resurrecting_ids(self):
+        with closing(sqlite3.connect(self.path)) as connection, connection:
+            connection.execute("""CREATE TABLE session_deletions (
+                session_key TEXT PRIMARY KEY, owner_key TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL
+            )""")
+            for name, state in (("pending-old", "pending"), ("complete-old", "complete")):
+                connection.execute("INSERT INTO session_deletions VALUES (?, ?, ?, ?)",
+                                   (deletion_key(name), deletion_key("teacher-a"), state, "2026-12-02"))
+        database = SessionDatabase(self.path)
+        self.assertEqual(database.deletion_record("pending-old")["state"], "pending")
+        self.assertEqual(database.deletion_record("complete-old")["state"], "complete")
+        with self.assertRaises(ValueError):
+            self.make_session(database, "complete-old", "teacher-a")
+        database.complete_session_deletion("pending-old", "teacher-a")
+        reopened = SessionDatabase(self.path)
+        self.assertEqual(reopened.deletion_record("pending-old")["state"], "complete")
+        self.assertEqual(len(reopened.deletion_keys()), 2)
+        with closing(sqlite3.connect(self.path)) as connection, connection:
+            self.assertEqual(connection.execute("SELECT state FROM session_deletions WHERE session_key = ?",
+                                                (deletion_key("pending-old"),)).fetchone()[0], "pending")
+
+    def test_session_ids_are_not_silently_trimmed_or_truncated(self):
+        database = SessionDatabase(self.path)
+        self.make_session(database, "owned", "teacher-a")
+        for session_id in (" owned", "owned ", "owned" + "x" * 160, "owned\n"):
+            with self.assertRaises(ValueError):
+                self.make_session(database, session_id, "teacher-b")
+        self.assertEqual(database.get_session("owned")["owner_id"], "teacher-a")
+
+    def test_existing_session_owner_is_immutable_in_another_database_instance(self):
+        database = SessionDatabase(self.path)
+        self.make_session(database, "owned", "teacher-a")
+        other = SessionDatabase(self.path)
+        with self.assertRaises(ValueError):
+            self.make_session(other, "owned", "teacher-b")
+        self.assertEqual(database.get_session("owned")["owner_id"], "teacher-a")
+
+    def test_competing_first_owners_cannot_overwrite_each_other(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        databases = (SessionDatabase(self.path), SessionDatabase(self.path))
+        barrier = threading.Barrier(2)
+
+        def create(index):
+            barrier.wait(timeout=5)
+            try:
+                self.make_session(databases[index], "competing", f"teacher-{index}")
+                return f"teacher-{index}"
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(create, range(2)))
+        winners = [owner for owner in results if owner is not None]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(databases[0].get_session("competing")["owner_id"], winners[0])
+
+    def test_upload_owner_and_identity_persist_with_normalized_path_lookup(self):
+        database = SessionDatabase(self.path)
+        path = os.path.join(self.directory.name, "clip.mp4")
+        binding = {"path": os.path.realpath(path), "identity": {"size": 12, "mtime_ns": 34}}
+        database.register_video_upload("a" * 32, "teacher-a", binding)
+        other = SessionDatabase(self.path)
+        found = other.video_upload(path=path.upper() if os.name == "nt" else path)
+        self.assertEqual(found["owner_id"], "teacher-a")
+        self.assertEqual(found["binding"], binding)
+        self.assertEqual(other.video_upload(upload_id="a" * 32), found)
+        self.assertIsNone(other.video_upload(upload_id="unknown"))
 
     def test_qualified_attention_matches_full_reports_without_changing_legacy_data(self):
         database = SessionDatabase(self.path)

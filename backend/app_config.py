@@ -175,6 +175,7 @@ class AppConfig:
     supabase_url: str
     supabase_publishable_key: str
     supabase_server_key: str
+    archive_enabled: bool
     supabase_auth_enabled: bool
     session_secret: str
     session_secret_file: str
@@ -206,6 +207,9 @@ def load_config(base_dir=None, environ=None):
     ).strip()
     if supabase_server_key and not auth_enabled:
         raise ValueError("Supabase server key requires Supabase Auth settings")
+    archive_enabled = env_flag("CLASSMOOD_ARCHIVE_ENABLED", False, environment)
+    if archive_enabled and (not auth_enabled or not supabase_server_key):
+        raise ValueError("Cloud archive requires Supabase Auth and a server-only key")
 
     allowed_origins = tuple(
         origin.strip()
@@ -439,6 +443,7 @@ def load_config(base_dir=None, environ=None):
         supabase_url=supabase_url,
         supabase_publishable_key=supabase_publishable_key,
         supabase_server_key=supabase_server_key,
+        archive_enabled=archive_enabled,
         supabase_auth_enabled=auth_enabled,
         session_secret=environment.get(
             "CLASSMOOD_SESSION_SECRET",

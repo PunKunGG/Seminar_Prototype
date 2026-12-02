@@ -4,11 +4,16 @@ This document records the existing prototype and the report/evidence changes app
 
 ## Users and Purpose
 
-Teachers create analysis rounds for a course and room, analyze an uploaded video or a server-connected webcam, and review anonymous behavior estimates, reports, and evidence. Reviewers can compare estimated behavior with source footage. These estimates do not establish learning, comprehension, identity, or actual sleep.
+Teachers create analysis rounds for a course and room, analyze an uploaded video or a server-connected webcam, and review position-ID behavior estimates, reports, and evidence. These records are not guaranteed anonymous. Reviewers can compare estimated behavior with source footage. These estimates do not establish learning, comprehension, identity, or actual sleep.
 
 ## Current Scope
 
-- Login uses Supabase Auth. Completed reports and images can be archived privately in Supabase. SQLite retains local round and tracking data.
+- The approved workflow (2026-12-02) runs the project on the computer used as the server; no hosted deployment is required. Login still uses Supabase Auth. Analysis results, source videos and images stay on that server with cloud archive disabled by default, independently of whether an old server key remains configured. This is not a fully offline application.
+- An optional legacy archive requires explicit configuration and a server key. Local mode does not read, write, or fall back to cloud analysis archives. Disabling it does not delete older cloud copies. No automatic expiry or 30-day deletion is included.
+- A public Thai Privacy Notice is a draft for advisor/university review. It discloses local media and exports, account authentication/CDN services, and unresolved controller/contact/legal-basis/retention decisions; it is not a certification of PDPA compliance or consent from the people filmed.
+- New authenticated video rounds must use an upload registered to the current account. Knowing a path, upload ID, or permitted directory does not authorize another account's file. Unregistered historical files must be uploaded again for a new round; existing owner-bound historical playback is preserved.
+- Owners can manually delete a local round from history after confirming. Delete its report, tracking results, local evidence images and runtime statistics; retain source videos (which may be shared), exported/downloaded files and previous cloud copies. Running or cleanup-required workers must be stopped first. An interrupted SQLite active row without an actual worker is removable. This is not automatic retention.
+- Deletion is local-profile only; disable it when legacy cloud archiving is enabled. Failed cleanup stays marked for retry, with report/media access denied until cleanup completes. Deleted IDs cannot restart or reappear from stale statistics.
 - Detection uses person pose and phone/screen object context. No face recognition, eyelid analysis, or audio analysis is used.
 - IDs apply inside one round and are anchored to positions. They do not establish the same person's identity after a seat swap. A fixed camera is required.
 - Users choose a 15-300 second summary interval; the default is 30 seconds. This is separate from per-behavior state confirmation and report qualification.

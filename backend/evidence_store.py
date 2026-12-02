@@ -48,6 +48,9 @@ class EvidenceStore:
         directory = os.path.abspath(self.session_directory(session_id))
         if os.path.commonpath([directory, self.root]) != self.root:
             raise ValueError("Evidence directory is outside the configured root")
+        expected = os.path.join(os.path.realpath(self.root), self.session_folder_name(session_id))
+        if os.path.normcase(os.path.realpath(directory)) != os.path.normcase(expected):
+            raise ValueError("Evidence directory is an unsafe alias")
         if os.path.isdir(directory):
             shutil.rmtree(directory)
 

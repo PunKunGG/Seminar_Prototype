@@ -78,143 +78,83 @@ git rm --cached -- backend/data/stats.json
 
 คำสั่งนี้ไม่ลบไฟล์จริงในเครื่อง แค่บอก Git ว่าไม่ต้องตามไฟล์นี้แล้ว
 
-## การติดตั้งหลัง clone repo
+## ติดตั้งบนเครื่องใหม่ (Supabase Auth เท่านั้น)
 
-### 1. Clone repo
+เครื่องที่รัน Python เป็นทั้งเซิร์ฟเวอร์วิเคราะห์และที่เก็บรายงาน ไม่ต้อง deploy เซิร์ฟเวอร์กลางหรือเปิดให้เครื่องอื่นเข้าถึง คู่มือนี้ใช้ Windows PowerShell เป็นหลัก และต้องมี **Git, Python 3.11 และอินเทอร์เน็ต** สำหรับติดตั้ง, ล็อกอิน และโหลดไลบรารีของหน้าเว็บ
 
-```bash
-git clone <repository-url>
+### 1. Clone และติดตั้ง dependencies
+
+```powershell
+git clone https://github.com/PunKunGG/Seminar_Prototype.git
 cd Seminar_Prototype
+py -3.11 -m venv venv
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-### 2. สร้าง virtual environment
+ถ้าไม่มีคำสั่ง `py` ให้ใช้ `python -m venv venv` หลังตรวจว่า `python --version` เป็น 3.11 คำสั่งด้านบนเรียก Python ใน `venv` โดยตรง จึงไม่ต้องรัน `Activate.ps1` และไม่ต้องติดตั้ง Flask, OpenCV หรือ PyTorch แยกจาก `requirements.txt`
 
-Windows:
+สำหรับ macOS/Linux ที่มี Python 3.11 ใช้ `python3.11 -m venv venv` และ `./venv/bin/python -m pip install -r requirements.txt` หลัง `clone` และ `cd` เช่นเดียวกัน
 
-```powershell
-python -m venv venv
-.\venv\Scripts\Activate.ps1
-```
+### 2. เตรียมไฟล์โมเดล
 
-ถ้าใช้ CMD:
+ดาวน์โหลดจาก [Ultralytics Assets รุ่น v8.1.0](https://github.com/ultralytics/assets/releases/tag/v8.1.0) หรือใช้ไฟล์รุ่นเดียวกับเครื่องเดโม วางไฟล์ไว้ใน `backend/` โดยไม่เปลี่ยนชื่อ:
 
-```cmd
-python -m venv venv
-venv\Scripts\activate.bat
-```
+- `yolov8s-pose.pt` สำหรับวิเคราะห์ท่าทาง หรือ `yolov8n-pose.pt` เป็นตัวเลือกที่เล็กกว่า ถ้าไม่พบทั้งคู่ ระบบจะพยายามดาวน์โหลดโมเดล pose เมื่อเริ่มวิเคราะห์ครั้งแรก
+- `yolov8n.pt` สำหรับตรวจโทรศัพท์และจอเพื่อใช้เป็นบริบท ถ้าไม่พบไฟล์นี้ ตัววิเคราะห์จะข้ามการตรวจวัตถุส่วนนี้ ไม่ได้ดาวน์โหลดให้เอง
 
-macOS/Linux:
+ไฟล์ `.pt` ไม่ได้มาพร้อม Git แนะนำให้เตรียมไว้ก่อนวันสาธิต
 
-```bash
-python -m venv venv
-source venv/bin/activate
-```
+### 3. เตรียมบัญชีและคีย์สำหรับล็อกอิน
 
-แนะนำให้เช็ก Python ก่อนติดตั้ง dependency:
+1. ใช้ **Supabase project เดิม** ถ้าผู้ดูแลเตรียมบัญชีไว้แล้ว หรือสร้าง project ของตัวเองเมื่ออยากจัดการบัญชีแยกกัน บัญชีเดิมใช้กับ project ใหม่ไม่ได้จนกว่าจะสร้างบัญชีใน project นั้น
+2. เปิด **Connect** ใน Dashboard เพื่อดู **Project URL** และ **Publishable key** หรือดูคีย์ที่ **Settings → API Keys** ตาม [คู่มือ API keys ของ Supabase](https://supabase.com/docs/guides/getting-started/api-keys) ใช้ URL ของ project โดยไม่ต่อ `/auth/v1` หรือ `/rest/v1`
+3. เปิดการเข้าสู่ระบบด้วย Email/Password และแนะนำให้ปิด **Allow new users to sign up** ใน [การตั้งค่า Auth](https://supabase.com/docs/guides/auth/general-configuration) สำหรับระบบที่ต้องการจำกัดบัญชี หน้า ClassMood ไม่มีหน้าสมัครสมาชิก
+4. หากยังไม่มีบัญชี ให้ผู้ดูแลเปิด **Authentication → Users → Add user → Create new user** ตั้งอีเมลและรหัสผ่าน และตรวจว่าบัญชียืนยันอีเมลแล้วก่อนใช้ล็อกอิน
 
-```bash
-python --version
-```
+**ไม่ต้อง** ลง SQL migration, สร้างตารางรายงาน/Storage bucket ใน Supabase, ติดตั้ง Supabase CLI หรือใช้ `SUPABASE_SECRET_KEY` / `SUPABASE_SERVICE_ROLE_KEY` ในโหมดนี้
 
-โปรเจกต์นี้พัฒนากับ Python 3.11 ถ้าใช้ Python ใหม่มาก ๆ แล้วติดปัญหา dependency ให้ลองใช้ Python 3.10 หรือ 3.11
+### 4. ตั้งค่า `.env` ที่ราก repo
 
-### 3. ติดตั้ง dependencies
-
-```bash
-pip install -r requirements.txt
-```
-
-Dependencies หลักอยู่ใน `requirements.txt`:
-
-- Flask
-- Flask-CORS
-- Ultralytics
-- OpenCV
-- NumPy 1.x สำหรับ OpenCV 4.9
-- PyTorch 2.5.1 และ Torchvision 0.20.1 สำหรับ checkpoint ของ YOLO รุ่นปัจจุบัน
-
-เวอร์ชัน NumPy, PyTorch และ Torchvision ถูกจำกัดไว้ใน `requirements.txt` โดยตั้งใจ การปล่อยให้ pip เลือกรุ่นล่าสุดอาจทำให้ OpenCV import ไม่ได้หรือ Ultralytics 8.1 โหลดไฟล์โมเดลเดิมไม่สำเร็จ
-
-### 4. เตรียมไฟล์โมเดล YOLO
-
-ระบบจะพยายามหาไฟล์โมเดลใน `backend/` และ project root ก่อน ถ้าไม่เจอ Ultralytics จะพยายามดาวน์โหลดให้อัตโนมัติในครั้งแรกที่รัน
-
-ไฟล์ที่ใช้ได้:
-
-- `yolov8s.pt` หรือ `yolov8n.pt` สำหรับตรวจจับคน
-- `yolov8s-pose.pt` หรือ `yolov8n-pose.pt` สำหรับวิเคราะห์ท่าทาง
-
-วางไฟล์ไว้ได้ที่:
-
-```text
-Seminar_Prototype/
-backend/
-```
-
-หรือ project root:
-
-```text
-Seminar_Prototype/
-```
-
-หมายเหตุ: ไฟล์ `.pt` ถูก ignore เพราะมีขนาดใหญ่ จึงต้องดาวน์โหลดหรือคัดลอกมาเองหลัง clone repo
-
-### 5. ตั้งค่า Supabase Auth
-
-คัดลอกไฟล์ตัวอย่างเป็น `.env`:
-
-```powershell
-Copy-Item .env.example .env
-```
-
-ใส่ค่า `SUPABASE_URL` และ `SUPABASE_PUBLISHABLE_KEY` จาก Supabase เพื่อเปิดใช้ล็อกอิน
-คง `CLASSMOOD_ARCHIVE_ENABLED=false` สำหรับการใช้เครื่องนี้เป็น server: ผลวิเคราะห์ ภาพ และคลิปอยู่ในเครื่อง ไม่มีการอ่านหรือสำรองรายงานขึ้น Supabase แม้มี server key เก่าค้างใน environment การเข้าสู่ระบบยังใช้ Supabase Auth และหน้า dashboard ยังโหลดไลบรารีจาก CDN จึงยังต้องใช้อินเทอร์เน็ต ไม่ใช่ระบบ offline ทั้งหมด
-
-ตัวเชื่อม archive เดิมยังเก็บไว้เพื่อความเข้ากันได้ แต่ต้องเปิด `CLASSMOOD_ARCHIVE_ENABLED=true` อย่างชัดเจนพร้อม `SUPABASE_SECRET_KEY` (หรือ `SUPABASE_SERVICE_ROLE_KEY`) ฝั่ง **Python server เท่านั้น** จึงจะทำงาน ไม่ใช่การตั้งค่าที่ใช้ใน workflow ปัจจุบัน ห้ามส่งคีย์นี้เข้า browser หรือ commit ลง repo หากเปิด archive ต้องเตรียม schema และ private bucket ตาม `supabase/README.md` ก่อน การปิด archive ไม่ลบข้อมูลที่เคยส่งไปแล้ว
-
-จากนั้นไปที่ `Authentication > Users` ใน Supabase แล้วสร้างบัญชีอาจารย์อย่างน้อยหนึ่งบัญชี หน้า ClassMood ไม่มีปุ่มสมัครสมาชิกสาธารณะ ผู้ดูแลจึงเป็นคนกำหนดว่าใครเข้าใช้งานได้
-สำหรับโปรเจกต์ Supabase ใหม่ ให้ไปที่ `Authentication > Sign In / Providers` แล้วปิด `Allow new users to sign up` ด้วย เพื่อป้องกันการสมัครผ่าน Auth API โดยตรง
-
-ค่าที่ควรใช้ตอน deploy ผ่าน HTTPS:
+รัน `Copy-Item .env.example .env` ใน PowerShell สำหรับเครื่องใหม่ที่ยังไม่มี `.env` (macOS/Linux ใช้ `cp .env.example .env`) แล้วแทนค่า URL และคีย์ตัวอย่างด้วยค่าของ project:
 
 ```dotenv
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_PUBLISHABLE_KEY=sb_publishable_your_key
 CLASSMOOD_REQUIRE_AUTH=true
-CLASSMOOD_SESSION_COOKIE_SECURE=true
-CLASSMOOD_SESSION_SECRET=<ค่าสุ่มคงที่อย่างน้อย 32 ตัวอักษร>
+CLASSMOOD_ARCHIVE_ENABLED=false
+CLASSMOOD_SESSION_COOKIE_SECURE=false
+CLASSMOOD_HOST=127.0.0.1
+CLASSMOOD_PORT=5000
 ```
 
-บนเครื่อง local ให้ `CLASSMOOD_SESSION_COOKIE_SECURE=false` และปล่อย `CLASSMOOD_SESSION_SECRET` ว่างได้ ระบบจะสร้างค่าคงที่ไว้ที่ `backend/data/session_secret` ซึ่ง Git ignore ไว้แล้ว
+- คง `CLASSMOOD_ARCHIVE_ENABLED=false` เพื่อไม่อ่านหรือส่งรายงานและภาพไปยังคลัง Supabase ค่านี้ไม่ลบสำเนาบนคลาวด์ที่อาจมีอยู่เดิม
+- ใช้ `CLASSMOOD_SESSION_COOKIE_SECURE=false` สำหรับ HTTP บนเครื่องตัวเอง และไม่ต้องกำหนด `CLASSMOOD_SESSION_SECRET` ระบบจะสร้างไว้ใน `backend/data/session_secret` เอง
+- ค่าที่ตั้งใน environment ของเครื่องมีลำดับเหนือ `.env` หากโหมดที่เห็นไม่ตรง ให้ตรวจค่าที่เคยตั้งใน shell แล้วเปิดเซิร์ฟเวอร์ใหม่ ห้าม commit `.env`, รหัสผ่าน หรือไฟล์ข้อมูลจริง
 
-## วิธีรัน
+### 5. เปิดเซิร์ฟเวอร์และลองรอบแรก
 
-จาก project root:
-
-```bash
-cd backend
-python server.py
-```
-
-จากนั้นเปิดเว็บ:
-
-```text
-http://127.0.0.1:5000
-```
-
-ถ้าต้องการเปลี่ยน host หรือ port:
-
-Windows PowerShell:
+จากราก repo เปิดเซิร์ฟเวอร์และปล่อยเทอร์มินัลไว้:
 
 ```powershell
-$env:CLASSMOOD_HOST="127.0.0.1"
-$env:CLASSMOOD_PORT="5000"
-python server.py
+.\venv\Scripts\python.exe backend\server.py
 ```
 
-macOS/Linux:
+macOS/Linux ใช้ `./venv/bin/python backend/server.py` เปิด [ClassMood AI](http://127.0.0.1:5000/) แล้วล็อกอินด้วยอีเมลและรหัสผ่านที่เตรียมไว้ หากพอร์ต `5000` ถูกใช้ ให้เปลี่ยน `CLASSMOOD_PORT` และเปิด URL ตามพอร์ตใหม่
 
-```bash
-CLASSMOOD_HOST=127.0.0.1 CLASSMOOD_PORT=5000 python server.py
-```
+1. เปิด [หน้า Privacy](http://127.0.0.1:5000/privacy.html) เพื่อตรวจว่าระบบแจ้งว่า **จัดเก็บในเครื่อง ปิดคลังคลาวด์ และเปิด Supabase Auth**
+2. สร้างรอบใหม่ ตั้งวันที่และเวลาเริ่มบันทึก แล้วอัปโหลดคลิป MP4 ที่มีสิทธิ์ใช้ สำหรับเดโมรายงานให้ใช้คลิปที่ท่าปกติต่อเนื่องพอผ่านเกณฑ์ ไม่ใช้คลิปไม่กี่วินาทีแล้วคาดว่าจะมีพฤติกรรมที่นับในรายงาน
+3. รอให้วิเคราะห์เสร็จ กลับหน้าประวัติแล้วเปิดรายงานเดิมอีกครั้ง ไม่ต้องส่งออก PDF เพื่อให้รายงานถูกบันทึก
+
+### ข้อมูลอยู่ที่ไหน
+
+| ข้อมูล | ตำแหน่งค่าเริ่มต้นบนเครื่องที่รันเซิร์ฟเวอร์ |
+| --- | --- |
+| รอบวิเคราะห์ ผลราย ID และข้อมูลรายงาน | `backend/data/classmood.db` |
+| สถิติย้อนหลังและกิจกรรม | `backend/data/stats.json` |
+| ภาพอ้างอิงและภาพหลักฐาน | `backend/data/evidence/` |
+| คลิปที่อัปโหลด | `backend/video_sources/` |
+
+การ clone ใหม่หรือใช้บัญชีเดิมกับเซิร์ฟเวอร์เครื่องใหม่ **ไม่ย้ายประวัติหรือคลิป** เครื่องใหม่จะเริ่มจากฐานข้อมูลของตัวเอง ส่วนการเปลี่ยนเครื่องเปิดเบราว์เซอร์โดยยังเข้าเซิร์ฟเวอร์เดิมไม่ได้ย้ายฐานข้อมูล ระบบไม่ลบคลิปอัตโนมัติหรือเมื่อลบรอบ จึงควรจัดการพื้นที่ไฟล์ในเครื่องตามการใช้งาน สำหรับคลัง Supabase แบบเดิมที่ปิดไว้ ดู [เอกสาร Supabase ของโครงการ](supabase/README.md)
 
 ## วิธีใช้งานหน้าเว็บ
 
@@ -289,7 +229,7 @@ CLASSMOOD_HOST=127.0.0.1 CLASSMOOD_PORT=5000 python server.py
 ไฟล์เหล่านี้เปลี่ยนทุกครั้งที่ทดสอบ จึงไม่ควร commit ขึ้น repo
 SQLite จะถูกสร้างให้อัตโนมัติเมื่อเปิด server ครั้งแรก ไม่ต้องติดตั้ง database server เพิ่ม
 การเปิด server รุ่นนี้เพิ่มตาราง `video_uploads` ใน SQLite โดยไม่ลบข้อมูลเดิม เพื่อผูกไฟล์ใหม่กับเจ้าของบัญชีและตรวจว่าไฟล์ไม่ได้ถูกแทนที่ การเปิดรอบใหม่ต้องอัปโหลดไฟล์ด้วยบัญชีนั้น ไฟล์เก่าที่ไม่มีทะเบียนต้องอัปโหลดใหม่ แต่หลักฐานวิดีโอที่ผูกกับรอบเก่าไว้แล้วยังดูได้ตามสิทธิ์เดิม
-ระบบไม่มีการลบอัตโนมัติหรือหมดอายุ 30 วัน ผู้ดูแลต้องตกลงนโยบายเก็บรักษาและวิธีรับคำขอกับมหาวิทยาลัย หน้า `/privacy.html` เป็นฉบับร่างก่อนยืนยันผู้รับผิดชอบ ช่องทางติดต่อ และฐานกฎหมาย การเก็บในเครื่องไม่ได้ทำให้ข้อมูลพ้นจาก PDPA โดยอัตโนมัติ
+ระบบไม่มีการลบอัตโนมัติหรือหมดอายุ 30 วัน ผู้ดำเนินการโครงการต้องกำหนดนโยบายเก็บรักษาและวิธีรับคำขอตามการใช้งานจริง หน้า `/privacy.html` ยังเป็นฉบับร่าง โดยระบุบทบาทผู้ดูแลโครงการเป็นผู้ติดต่อและเว้นชื่อกับอีเมลไว้ การเก็บในเครื่องไม่ได้ทำให้ข้อมูลพ้นจาก PDPA โดยอัตโนมัติ
 รอบ SQLite เก่าที่ไม่มีเจ้าของจะไม่แสดงแก่บัญชีที่ล็อกอินเพื่อไม่ให้ข้อมูลข้ามผู้ใช้; ต้องตรวจสอบเจ้าของก่อนย้ายข้อมูลเดิม
 
 ## API สำคัญ

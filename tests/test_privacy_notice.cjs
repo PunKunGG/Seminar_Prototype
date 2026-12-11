@@ -44,8 +44,30 @@ test('draft describes purpose, access, browser storage and pending rights proces
     'ผู้ที่อาจเข้าถึงข้อมูล', 'ผู้ดูแลระบบปฏิบัติการ', 'ผู้รับไฟล์',
     'คุกกี้เซสชัน', 'คุกกี้เพื่อการตลาด',
     'สิทธิและการยื่นคำขอ', 'เงื่อนไขและข้อยกเว้นตามกฎหมาย',
-    'ยังต้องยืนยันผู้รับผิดชอบ ช่องทางติดต่อ', 'ยังไม่มีช่องทางที่ใช้ยื่นคำขอได้',
+    'ยังไม่มีช่องทางที่ใช้ยื่นคำขอได้จนกว่าจะระบุอีเมลจริง',
   ]) assert.ok(html.includes(text), `Missing: ${text}`);
+});
+
+test('draft names the project contact role and links to the contact section', () => {
+  assert.match(html, /id="privacy-contact"/);
+  assert.match(html, /<h2 id="contact-title">\s*ผู้ดูแลโครงการ(?:และผู้ติดต่อเรื่องข้อมูลส่วนบุคคล)?\s*<\/h2>/);
+  assert.match(html, /<p>\s*ชื่อ:\s*[^<]+<\/p>/);
+  assert.match(html, /<p>\s*อีเมล:\s*[^<]+<\/p>/);
+  assert.match(html, /href="#privacy-contact"/);
+  assert.match(html, /ยังไม่ใช่ประกาศฉบับสมบูรณ์/);
+  assert.doesNotMatch(html, /mailto:\s*\[กรอกอีเมลโครงการ\]/);
+  assert.doesNotMatch(html, /มหาวิทยาลัย/);
+});
+
+test('footer opens the respondent form beside the notice without passing analysis data', () => {
+  const footer = index.match(/<footer\b[^>]*>[\s\S]*?<\/footer>/)[0];
+  assert.match(footer, /href="privacy\.html"/);
+  const link = footer.match(/<a\b[^>]*href="(https:\/\/docs\.google\.com\/forms\/[^\"]+)"[^>]*>แบบสอบถามการใช้งาน<\/a>/);
+  assert.ok(link, 'Feedback survey link is missing');
+  assert.match(link[1], /^https:\/\/docs\.google\.com\/forms\/d\/e\/[\w-]+\/viewform$/);
+  assert.match(link[0], /target="_blank"/);
+  assert.match(link[0], /rel="[^"]*\bnoopener\b[^"]*\bnoreferrer\b/);
+  assert.match(html, /คำตอบที่ผู้ตอบส่งจะเก็บใน Google Forms แยกจากรายงานและคลิปบนเครื่อง/);
 });
 
 test('valid local and cloud configuration is described explicitly', async () => {

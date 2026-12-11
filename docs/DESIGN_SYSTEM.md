@@ -8,6 +8,8 @@ Use the dashboard's existing typography, blue selected controls, white/gray oper
 
 Provide a standalone Thai draft notice accessible before login, with links from login, video upload and footer. Use a quiet, readable single-column layout, clear draft and pending approval status, visible keyboard focus, responsive wrapping, and no external assets or dependencies on the notice page. Report storage and authentication configuration only when the public config is complete and internally consistent; otherwise state that it cannot be verified. Do not present the notice as consent or require a checkbox.
 
+Place the optional survey link beside the notice in the footer. Both links open in a new tab without interrupting analysis; allow them to wrap on narrow screens. Use the respondent URL, not the form editor or an embedded form.
+
 ## Reports
 
 Keep ID portraits at 80 by 80 pixels with fixed placeholders and existing image dialogs. ID summaries retain portraits, observed time, qualified time, and attention even if no behavior passes the policy. Hide behavior columns only if all displayed IDs have zero counts; individual zero cells use a dash. Exported spreadsheets retain full columns and numeric zeros.

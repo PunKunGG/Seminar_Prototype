@@ -1,0 +1,41 @@
+name: classmood-local
+
+services:
+  app:
+    build: .
+    platform: linux/amd64
+    init: true
+    environment:
+      CLASSMOOD_PORT: "${CLASSMOOD_DOCKER_PORT:-8088}"
+    ports:
+      - "127.0.0.1:${CLASSMOOD_DOCKER_PORT:-8088}:8080"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - type: volume
+        source: local-data
+        target: /app/backend/local_data
+      - type: bind
+        source: ./backend/yolov8s-pose.pt
+        target: /app/backend/yolov8s-pose.pt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./backend/yolov8n.pt
+        target: /app/backend/yolov8n.pt
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "backend/docker_serve.py", "--healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 8
+      start_period: 10s
+    stop_grace_period: 15s
+
+volumes:
+  local-data:

@@ -1,0 +1,13 @@
+*
+!requirements.txt
+!backend/
+backend/*
+!backend/*.py
+!dashboard/
+dashboard/*
+!dashboard/*.html
+!dashboard/*.css
+!dashboard/*.js
+!dashboard/asset/
+dashboard/asset/*
+!dashboard/asset/Logo.png

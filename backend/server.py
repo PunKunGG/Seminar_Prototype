@@ -4,20 +4,23 @@ import ipaddress
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
+from functools import wraps
 from urllib.parse import quote
 
 import cv2
-from flask import Flask, jsonify, send_file, send_from_directory, Response, request, session
+from flask import Flask, g, jsonify, send_file, send_from_directory, Response, request, session
 from flask_cors import CORS
 from werkzeug.utils import secure_filename
 
 from app_config import CONFIG
 from auth_service import (
+    AuthServiceUnavailable,
     AuthVerificationError,
     SupabaseAuthService,
     load_or_create_session_secret,
@@ -33,12 +36,13 @@ from behavior_analyzer import (
     get_behavior_label_th,
 )
 from evidence_store import EvidenceStore
+from local_auth import authenticate_local, local_mutation_guard
 from person_tracking import (
     BEHAVIOR_KEYS,
     DEFAULT_TRANSITION_SECONDS,
     SessionTracker,
 )
-from session_database import SessionDatabase, validate_session_id, deletion_key
+from session_database import LOGIN_IDLE_SECONDS, SessionDatabase, validate_session_id, deletion_key
 from report_qualification import REPORT_POLICY, minimum_behavior_seconds, qualify_tracking
 from supabase_archive import ArchiveError, SupabaseArchive
 from video_sampling import (
@@ -59,26 +63,35 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
+if CONFIG.local_auth_enabled:
+    session_database = SessionDatabase(CONFIG.session_database_file)
+    session_database.initialize_local_accounts()
+    if not session_database.has_local_account():
+        raise SystemExit("No local account. Run: python backend/manage_local_account.py create")
+
 app = Flask(__name__, static_folder=CONFIG.dashboard_dir)
-if CONFIG.supabase_auth_enabled:
+if CONFIG.auth_enabled:
     app.config.update(
         SECRET_KEY=load_or_create_session_secret(
             CONFIG.session_secret,
             CONFIG.session_secret_file,
         ),
-        SESSION_COOKIE_NAME="classmood_session",
+        SESSION_COOKIE_NAME="classmood_local_session" if CONFIG.local_auth_enabled else "classmood_session",
         SESSION_COOKIE_HTTPONLY=True,
-        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SAMESITE="Strict" if CONFIG.local_auth_enabled else "Lax",
         SESSION_COOKIE_SECURE=CONFIG.session_cookie_secure,
-        PERMANENT_SESSION_LIFETIME=timedelta(minutes=55),
+        # Keep a short expired-cookie grace so Flask can explain why a login expired.
+        PERMANENT_SESSION_LIFETIME=(timedelta(seconds=LOGIN_IDLE_SECONDS, days=1)
+                                    if CONFIG.local_auth_enabled else timedelta(minutes=55)),
         SESSION_REFRESH_EACH_REQUEST=False,
     )
 
-CORS(
-    app,
-    resources={r"/api/*": {"origins": CONFIG.allowed_origins}},
-    supports_credentials=True,
-)
+if not CONFIG.local_auth_enabled:
+    CORS(
+        app,
+        resources={r"/api/*": {"origins": CONFIG.allowed_origins}},
+        supports_credentials=True,
+    )
 supabase_auth = (
     SupabaseAuthService(
         CONFIG.supabase_url,
@@ -90,6 +103,7 @@ supabase_auth = (
 
 PUBLIC_API_PATHS = frozenset({
     "/api/config",
+    "/api/auth/login",
     "/api/auth/session",
     "/api/auth/logout",
 })
@@ -98,7 +112,7 @@ PUBLIC_API_PATHS = frozenset({
 def _owns_local_session(session_id):
     if session_database.deletion_record(session_id):
         return False
-    if not CONFIG.supabase_auth_enabled:
+    if not CONFIG.auth_enabled:
         return True
     stored = session_database.get_session(session_id)
     return bool(
@@ -113,42 +127,126 @@ def _no_store(response):
     return response
 
 
+def _auth_denied(code="AUTH_REQUIRED"):
+    response = _no_store(jsonify({"error": "Authentication required", "code": code}))
+    response.headers["X-ClassMood-Auth"] = code
+    return response, 401
+
+
+def _login_denied(state):
+    return _auth_denied("AUTH_IDLE_EXPIRED" if state == "expired" else "AUTH_REAUTH_REQUIRED")
+
+
+def _login_cookie_identity():
+    user = session.get("auth_user")
+    login_id = session.get("login_session_id")
+    if isinstance(login_id, str) and isinstance(user, dict) and isinstance(user.get("id"), str):
+        return login_id, user["id"]
+    return None
+
+
+def _auth_clock():
+    return int(time.time())
+
+
+def _auth_origin_allowed(*, required=False):
+    origin = request.headers.get("Origin")
+    return (origin is None and not required) or origin == request.host_url.rstrip("/")
+
+
+def _local_request_allowed():
+    host = re.fullmatch(r"(?:localhost|127\.0\.0\.1)(?::([1-9][0-9]{0,4}))?", request.host, re.IGNORECASE)
+    return bool(host and int(host[1] or 80) == CONFIG.port and _is_loopback_request())
+
+
+def _recheck_local_login():
+    if CONFIG.local_auth_enabled:
+        state, _ = session_database.login_session_status(*g.login_identity, _auth_clock())
+        if state != "active":
+            return _login_denied(state)
+    return None
+
+
+def _serialize_local_changes(view):
+    @wraps(view)
+    def guarded_view(*args, **kwargs):
+        if not CONFIG.local_auth_enabled:
+            return view(*args, **kwargs)
+        with ExitStack() as guard:
+            try:
+                guard.enter_context(local_mutation_guard(CONFIG.data_dir))
+            except TimeoutError:
+                return _no_store(jsonify({"error": "Local write in progress; retry shortly"})), 503
+            if getattr(g, "login_identity", None) and (blocked := _recheck_local_login()):
+                return blocked
+            return view(*args, **kwargs)
+    return guarded_view
+
+
+def _bearer_token():
+    scheme, separator, token = request.headers.get("Authorization", "").partition(" ")
+    return token if separator and scheme.lower() == "bearer" else None
+
+
 @app.before_request
 def require_authenticated_api_session():
+    if CONFIG.local_auth_enabled:
+        if not _local_request_allowed():
+            return _no_store(jsonify({"error": "Local mode is limited to localhost"})), 403
+        if request.path.startswith("/api/"):
+            requires_origin = request.method not in {"GET", "HEAD", "OPTIONS"}
+            if (request.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}
+                    or not _auth_origin_allowed(required=requires_origin)):
+                return _no_store(jsonify({"error": "Origin not allowed"})), 403
     if (
         request.method == "OPTIONS"
         or not request.path.startswith("/api/")
         or request.path in PUBLIC_API_PATHS
     ):
         return None
-    if not CONFIG.supabase_auth_enabled:
+    if not CONFIG.auth_enabled:
         if not _is_loopback_request():
             return _no_store(jsonify({"error": "Local mode is limited to localhost"})), 403
-    if not CONFIG.supabase_auth_enabled or isinstance(session.get("auth_user"), dict):
-        view_args = request.view_args or {}
-        analysis_id = view_args.get("lab_id") or view_args.get("session_id")
-        if analysis_id:
-            try:
-                validate_session_id(analysis_id)
-            except ValueError:
-                return _no_store(jsonify({"error": "Invalid analysis session ID"})), 400
-            if session_database.deletion_record(analysis_id) and request.endpoint != "delete_analysis_session":
-                return _no_store(jsonify({"error": "Analysis session not found"})), 404
-            stored = session_database.get_session(analysis_id)
-            if CONFIG.supabase_auth_enabled and stored and stored.get("owner_id") != session["auth_user"]["id"]:
-                return _no_store(jsonify({"error": "Analysis session not found"})), 404
-        return None
-    return _no_store(jsonify({"error": "Authentication required"})), 401
+    else:
+        if request.path == "/api/auth/activity" and not _auth_origin_allowed(required=True):
+            return _no_store(jsonify({"error": "Origin not allowed"})), 403
+        identity = _login_cookie_identity()
+        expected_login = request.headers.get("X-ClassMood-Login")
+        if identity is None or (expected_login and identity[0] != expected_login):
+            return _auth_denied()
+        state, deadline = session_database.login_session_status(*identity, _auth_clock())
+        if state != "active":
+            return _login_denied(state)
+        g.login_identity = identity
+        g.login_deadline = deadline
+
+    view_args = request.view_args or {}
+    analysis_id = view_args.get("lab_id") or view_args.get("session_id")
+    if analysis_id:
+        try:
+            validate_session_id(analysis_id)
+        except ValueError:
+            return _no_store(jsonify({"error": "Invalid analysis session ID"})), 400
+        if session_database.deletion_record(analysis_id) and request.endpoint != "delete_analysis_session":
+            return _no_store(jsonify({"error": "Analysis session not found"})), 404
+        stored = session_database.get_session(analysis_id)
+        if CONFIG.auth_enabled and stored and stored.get("owner_id") != session["auth_user"]["id"]:
+            return _no_store(jsonify({"error": "Analysis session not found"})), 404
+        if CONFIG.local_auth_enabled and stored is None and request.endpoint not in {"set_source", "delete_analysis_session"}:
+            return _no_store(jsonify({"error": "Analysis session not found"})), 404
+    return None
 
 
 @app.get("/api/config")
 def public_config():
     return _no_store(jsonify({
         "auth": {
-            "enabled": CONFIG.supabase_auth_enabled,
-            "supabase_url": CONFIG.supabase_url,
-            "publishable_key": CONFIG.supabase_publishable_key,
+            "enabled": CONFIG.auth_enabled,
+            "mode": CONFIG.auth_mode,
+            **({"supabase_url": CONFIG.supabase_url, "publishable_key": CONFIG.supabase_publishable_key}
+               if not CONFIG.local_auth_enabled else {}),
         },
+        "sources": {"webcam_enabled": CONFIG.webcam_enabled},
         "storage": {
             "archive_enabled": CONFIG.archive_enabled,
             "analysis_storage": "local_and_cloud" if CONFIG.archive_enabled else "local",
@@ -157,28 +255,88 @@ def public_config():
     }))
 
 
+def _issue_login(auth_user, login_id):
+    session.clear()
+    session.permanent = True
+    session["auth_user"] = auth_user
+    session["login_session_id"] = login_id
+    return _no_store(jsonify({"ok": True, "user": auth_user, "login_id": login_id}))
+
+
+@app.post("/api/auth/login")
+@_serialize_local_changes
+def login_with_local_password():
+    if not CONFIG.local_auth_enabled:
+        return _no_store(jsonify({"error": "Local password login unavailable"})), 404
+    if not request.is_json:
+        return _no_store(jsonify({"error": "JSON login body required"})), 400
+    body = request.stream.read(4097)
+    if len(body) > 4096:
+        return _no_store(jsonify({"error": "Login body too large"})), 413
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        return _no_store(jsonify({"error": "Invalid login body"})), 400
+    user, login_id, retry_after = authenticate_local(
+        session_database, payload.get("username"), payload.get("password"), _auth_clock,
+    )
+    if retry_after:
+        response = _no_store(jsonify({"error": "Too many login attempts", "code": "LOGIN_RATE_LIMITED"}))
+        response.headers["Retry-After"] = retry_after
+        return response, 429
+    if not user:
+        return _no_store(jsonify({"error": "Invalid username or password", "code": "INVALID_CREDENTIALS"})), 401
+    if old_login := _login_cookie_identity():
+        session_database.revoke_login_session(*old_login, _auth_clock())
+    return _issue_login(user, login_id)
+
+
 @app.post("/api/auth/session")
 def create_auth_session():
+    if CONFIG.local_auth_enabled:
+        return _no_store(jsonify({"error": "Supabase login unavailable"})), 404
     if not CONFIG.supabase_auth_enabled or supabase_auth is None:
         return _no_store(jsonify({
             "ok": True,
             "auth_enabled": False,
         }))
 
-    authorization = request.headers.get("Authorization", "")
-    scheme, separator, access_token = authorization.partition(" ")
-    if not separator or scheme.lower() != "bearer":
-        return _no_store(jsonify({"error": "Invalid access token"})), 401
+    if not _auth_origin_allowed():
+        return _no_store(jsonify({"error": "Origin not allowed"})), 403
+    access_token = _bearer_token()
+    if not access_token:
+        return _auth_denied("AUTH_REAUTH_REQUIRED")
 
     try:
-        auth_user = supabase_auth.verify_access_token(access_token)
+        auth_user, login_id, password_at = supabase_auth.verify_login_session(access_token)
     except AuthVerificationError:
-        return _no_store(jsonify({"error": "Invalid access token"})), 401
+        return _auth_denied("AUTH_REAUTH_REQUIRED")
+    except AuthServiceUnavailable:
+        return _no_store(jsonify({"error": "Authentication service unavailable"})), 503
 
-    session.clear()
-    session.permanent = True
-    session["auth_user"] = auth_user
-    return _no_store(jsonify({"ok": True, "user": auth_user}))
+    now = _auth_clock()
+    identity = (login_id, auth_user["id"])
+    state, _ = session_database.login_session_status(*identity, now)
+    if state == "missing" and password_at is not None and 0 <= now - password_at <= 300:
+        state, _ = session_database.update_login_session(*identity, now, allow_create=True)
+    if state != "active":
+        return _login_denied(state)
+
+    return _issue_login(auth_user, login_id)
+
+
+@app.post("/api/auth/activity")
+def record_auth_activity():
+    if not CONFIG.auth_enabled:
+        return _no_store(jsonify({"ok": True, "auth_enabled": False}))
+    state, deadline = session_database.update_login_session(*g.login_identity, _auth_clock(), activity=True)
+    if state != "active":
+        return _login_denied(state)
+    if CONFIG.local_auth_enabled and deadline > g.login_deadline:
+        session.modified = True
+    return _no_store(jsonify({"ok": True, "idle_expires_at": deadline}))
 
 
 @app.get("/api/auth/me")
@@ -186,13 +344,46 @@ def current_auth_user():
     return _no_store(jsonify({
         "ok": True,
         "user": session.get("auth_user"),
+        **({"login_id": session["login_session_id"]} if CONFIG.local_auth_enabled else {}),
     }))
 
 
 @app.post("/api/auth/logout")
+@_serialize_local_changes
 def clear_auth_session():
-    if CONFIG.supabase_auth_enabled:
+    if CONFIG.local_auth_enabled:
+        identity = _login_cookie_identity()
+        expected_id = request.headers.get("X-ClassMood-Login")
+        if identity and expected_id and identity[0] != expected_id:
+            return _auth_denied("AUTH_REQUIRED")
+        if identity:
+            session_database.revoke_login_session(*identity, _auth_clock())
         session.clear()
+        return _no_store(jsonify({"ok": True}))
+    if CONFIG.supabase_auth_enabled:
+        if not _auth_origin_allowed():
+            return _no_store(jsonify({"error": "Origin not allowed"})), 403
+        cookie_identity = _login_cookie_identity()
+        expected_id = request.headers.get("X-ClassMood-Login")
+        identity = None
+        if cookie_identity and (not expected_id or cookie_identity[0] == expected_id):
+            identity = cookie_identity
+        elif token := _bearer_token():
+            try:
+                user, login_id, _ = supabase_auth.verify_login_session(token)
+                if expected_id and login_id != expected_id:
+                    return _auth_denied("AUTH_REAUTH_REQUIRED")
+                identity = (login_id, user["id"])
+            except AuthVerificationError:
+                return _auth_denied("AUTH_REAUTH_REQUIRED")
+            except AuthServiceUnavailable:
+                return _no_store(jsonify({"error": "Authentication service unavailable"})), 503
+        elif expected_id:
+            return _auth_denied("AUTH_REAUTH_REQUIRED")
+        if identity:
+            session_database.revoke_login_session(*identity, _auth_clock())
+        if cookie_identity is None or cookie_identity == identity:
+            session.clear()
     return _no_store(jsonify({"ok": True}))
 
 # 📊 เก็บสถิติย้อนหลัง
@@ -215,7 +406,8 @@ _alert_id_ctr = [0]  # ใช้ list เพื่อให้ nested function �
 app.config["MAX_CONTENT_LENGTH"] = (
     CONFIG.max_video_upload_mb * 1024 * 1024
 )
-session_database = SessionDatabase(CONFIG.session_database_file)
+if not CONFIG.local_auth_enabled:
+    session_database = SessionDatabase(CONFIG.session_database_file)
 supabase_archive = (
     SupabaseArchive(CONFIG.supabase_url, CONFIG.supabase_server_key)
     if CONFIG.archive_enabled else None
@@ -1600,7 +1792,7 @@ def get_session_tracks(session_id):
 def list_analysis_sessions():
     owner_id = (
         (session.get("auth_user") or {}).get("id")
-        if CONFIG.supabase_auth_enabled else None
+        if CONFIG.auth_enabled else None
     )
     local = session_database.list_sessions(owner_id)
     qualified_rates = (
@@ -1699,9 +1891,12 @@ def _discard_deleted_session_state(session_id):
 
 
 @app.delete("/api/sessions/<session_id>")
+@_serialize_local_changes
 def delete_analysis_session(session_id):
-    owner_id = (session.get("auth_user") or {}).get("id") if CONFIG.supabase_auth_enabled else None
+    owner_id = (session.get("auth_user") or {}).get("id") if CONFIG.auth_enabled else None
     with source_start_lock, ExitStack() as acquired:
+        if blocked := _recheck_local_login():
+            return blocked
         stored = session_database.get_session(session_id)
         previous = session_database.deletion_record(session_id)
         if (previous and previous["owner_key"] != deletion_key(owner_id)) or (
@@ -1740,13 +1935,13 @@ def delete_analysis_session(session_id):
 
 @app.route("/api/evidence/<session_id>/<path:filename>")
 def get_evidence_image(session_id, filename):
-    if not CONFIG.supabase_auth_enabled:
+    if not CONFIG.auth_enabled:
         blocked = _require_local_source_access()
         if blocked:
             return blocked
 
     path = evidence_store.resolve_file(session_id, filename)
-    if CONFIG.supabase_auth_enabled and not _owns_local_session(session_id):
+    if CONFIG.auth_enabled and not _owns_local_session(session_id):
         path = None
     if path is not None and os.path.isfile(path):
         return _no_store(send_from_directory(
@@ -1996,7 +2191,7 @@ def _with_video_evidence(session_id, report, *, archived=False):
 
 @app.get("/api/sessions/<session_id>/video")
 def get_session_video(session_id):
-    if not CONFIG.supabase_auth_enabled:
+    if not CONFIG.auth_enabled:
         blocked = _require_local_source_access()
         if blocked:
             return blocked
@@ -2011,6 +2206,7 @@ def get_session_video(session_id):
         response.content_length = os.fstat(handle.fileno()).st_size
         response.headers["Accept-Ranges"] = "bytes"
         response.make_conditional(request.environ, accept_ranges=True, complete_length=response.content_length)
+        _guard_media_response(response)
         response.call_on_close(handle.close)
         return _no_store(response)
     except Exception:
@@ -2155,27 +2351,63 @@ def _gen_annotated_mjpeg(lab_id, cam_id, mode):
         time.sleep(delay)
 
 
+class _LoginBoundMedia:
+    def __init__(self, content, identity):
+        self.content = content
+        self.identity = identity
+
+    def __iter__(self):
+        check_after = 0
+        try:
+            for chunk in self.content:
+                now = time.monotonic()
+                if now >= check_after:
+                    wall_time = _auth_clock()
+                    state, deadline = session_database.login_session_status(*self.identity, wall_time)
+                    if state != "active":
+                        break
+                    check_after = now + min(5, deadline - wall_time)
+                yield chunk
+        finally:
+            self.close()
+
+    def close(self):
+        content, self.content = self.content, ()
+        close = getattr(content, "close", None)
+        if close is not None:
+            close()
+
+
+def _guard_media_response(response):
+    if identity := getattr(g, "login_identity", None):
+        response.response = _LoginBoundMedia(response.response, identity)
+    return response
+
+
 @app.route("/api/stream/<lab_id>/<int:cam_id>")
 def stream_camera(lab_id, cam_id):
     """MJPEG streaming endpoint — browser แสดงผลแบบ live"""
-    return Response(
+    response = Response(
         _gen_mjpeg(lab_id, cam_id),
         mimetype="multipart/x-mixed-replace; boundary=frame",
     )
+    return _no_store(_guard_media_response(response))
 
 
 @app.route("/api/annotated-stream/<lab_id>/<int:cam_id>")
 def stream_annotated_camera(lab_id, cam_id):
     """MJPEG stream ที่วาดกรอบตรวจจับหรือ pose annotation"""
     mode = request.args.get("mode", "behavior").strip().lower()
-    return Response(
+    response = Response(
         _gen_annotated_mjpeg(lab_id, cam_id, mode),
         mimetype="multipart/x-mixed-replace; boundary=frame",
     )
+    return _no_store(_guard_media_response(response))
 
 
 # ─── Source Management APIs ───────────────────────────────────────────────────
 @app.route("/api/videos", methods=["POST"])
+@_serialize_local_changes
 def upload_video():
     """อัปโหลดวิดีโอเข้าโฟลเดอร์ที่ระบบอนุญาต แล้วส่ง path กลับไปตั้งเป็น source"""
     blocked = _require_local_source_access()
@@ -2191,12 +2423,17 @@ def upload_video():
     if path_error:
         return jsonify({"error": path_error}), 400
 
+    if blocked := _recheck_local_login():
+        return blocked
     os.makedirs(CONFIG.video_upload_dir, exist_ok=True)
     created = False
     try:
         with open(target_path, "xb") as output:
             created = True
             video_file.save(output)
+        if blocked := _recheck_local_login():
+            os.remove(target_path)
+            return blocked
         session_database.register_video_upload(
             upload_id, _video_upload_owner(), bind_video_source(target_path),
         )
@@ -2215,13 +2452,13 @@ def upload_video():
 
 
 def _video_upload_owner():
-    return (session.get("auth_user") or {}).get("id") if CONFIG.supabase_auth_enabled else "__local__"
+    return session["auth_user"]["id"] if CONFIG.auth_enabled else "__local__"
 
 
 def _authorized_video_source(source, upload_id=None):
     upload = session_database.video_upload(upload_id=upload_id) if upload_id is not None else session_database.video_upload(path=source)
     if upload is None:
-        if CONFIG.supabase_auth_enabled or upload_id is not None:
+        if CONFIG.auth_enabled or upload_id is not None:
             return None, "Video upload is not available"
         return bind_video_source(source), None
     if upload["owner_id"] != _video_upload_owner():
@@ -2284,6 +2521,7 @@ def get_source_status(lab_id, cam_id):
 
 
 @app.route("/api/sources/<lab_id>/<int:cam_id>", methods=["POST"])
+@_serialize_local_changes
 def set_source(lab_id, cam_id):
     """ตั้ง video source: {\"source\": 0} สำหรับ webcam หรือ {\"source\": \"path/video.mp4\"}"""
     blocked = _require_local_source_access()
@@ -2295,6 +2533,8 @@ def set_source(lab_id, cam_id):
         return jsonify({"error": "Invalid analysis session ID"}), 400
 
     with source_start_lock:
+        if blocked := _recheck_local_login():
+            return blocked
         return _set_source_for_owner(lab_id, cam_id)
 
 
@@ -2319,7 +2559,7 @@ def _set_source_for_owner(lab_id, cam_id):
     existing = session_database.get_session(lab_id)
     if existing and existing.get("owner_id") != (
         (session.get("auth_user") or {}).get("id")
-        if CONFIG.supabase_auth_enabled else None
+        if CONFIG.auth_enabled else None
     ):
         return jsonify({"error": "Analysis session is not available"}), 404
     if existing and existing.get("status") in {"completed", "cancelled"}:
@@ -2336,6 +2576,8 @@ def _set_source_for_owner(lab_id, cam_id):
     source, source_error = _normalize_video_source(source)
     if source_error:
         return jsonify({"error": source_error}), 400
+    if not CONFIG.webcam_enabled and isinstance(source, int):
+        return jsonify({"error": "Webcam is disabled in this profile", "code": "WEBCAM_DISABLED"}), 400
     if isinstance(source, str):
         try:
             recording_start = datetime.fromisoformat(body["recording_start"])
@@ -2364,6 +2606,8 @@ def _set_source_for_owner(lab_id, cam_id):
     metadata["report_policy"] = dict(REPORT_POLICY)
     test_cap.release()
 
+    if blocked := _recheck_local_login():
+        return blocked
     _set_session_name(lab_id, body.get("session_name"))
     _stop_capture(lab_id, cam_id)
     try:
@@ -2418,6 +2662,7 @@ def _set_source_for_owner(lab_id, cam_id):
 
 
 @app.route("/api/sources/<lab_id>/<int:cam_id>", methods=["DELETE"])
+@_serialize_local_changes
 def delete_source(lab_id, cam_id):
     """ลบ video source ของรอบวิเคราะห์"""
     blocked = _require_local_source_access()
@@ -2425,6 +2670,8 @@ def delete_source(lab_id, cam_id):
         return blocked
 
     with source_start_lock:
+        if blocked := _recheck_local_login():
+            return blocked
         stored = session_database.get_session(lab_id)
         if stored is None or not _owns_local_session(lab_id):
             return _no_store(jsonify({"error": "Analysis session not found"})), 404

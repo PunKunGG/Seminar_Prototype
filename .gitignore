@@ -32,6 +32,7 @@ logs/
 backend/video_sources/
 
 # Runtime analysis data
+backend/local_data/
 backend/data/stats.json
 backend/data/classmood.db*
 backend/data/evidence/

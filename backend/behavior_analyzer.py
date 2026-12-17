@@ -26,9 +26,19 @@ _CONTEXT_MODEL_NAME = "yolov8n.pt"
 _SCREEN_CLASS_IDS = frozenset({62, 63})
 _PHONE_CLASS_ID = 67
 
+def _required_local_model(name):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        raise FileNotFoundError(f"Required local model is missing: {name}")
+    return path
+
+
 def get_pose_model():
     global pose_model
     if pose_model is None:
+        if os.environ.get("CLASSMOOD_REQUIRE_LOCAL_MODELS") == "true":
+            pose_model = YOLO(_required_local_model(_MODEL_NAME))
+            return pose_model
         base = os.path.dirname(os.path.abspath(__file__))
         root = os.path.abspath(os.path.join(base, os.pardir))
         small_path = next(
@@ -52,6 +62,9 @@ def get_pose_model():
 def get_context_model():
     global context_model
     if context_model is not None:
+        return context_model
+    if os.environ.get("CLASSMOOD_REQUIRE_LOCAL_MODELS") == "true":
+        context_model = YOLO(_required_local_model(_CONTEXT_MODEL_NAME))
         return context_model
 
     base = os.path.dirname(os.path.abspath(__file__))

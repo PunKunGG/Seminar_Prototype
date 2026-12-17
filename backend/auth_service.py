@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import secrets
@@ -9,6 +11,10 @@ from uuid import UUID
 
 
 class AuthVerificationError(Exception):
+    pass
+
+
+class AuthServiceUnavailable(Exception):
     pass
 
 
@@ -38,9 +44,11 @@ class SupabaseAuthService:
                 payload = json.loads(response.read().decode("utf-8"))
         except HTTPError as error:
             error.close()
+            if error.code == 429 or error.code >= 500:
+                raise AuthServiceUnavailable("Supabase is temporarily unavailable") from error
             raise AuthVerificationError("Supabase rejected the access token") from error
         except (URLError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise AuthVerificationError("Supabase rejected the access token") from error
+            raise AuthServiceUnavailable("Supabase is temporarily unavailable") from error
 
         if not isinstance(payload, dict):
             raise AuthVerificationError("Supabase returned an invalid user")
@@ -59,6 +67,30 @@ class SupabaseAuthService:
             "id": normalized_id,
             "email": (email or "").strip(),
         }
+
+    def verify_login_session(self, access_token):
+        token = str(access_token or "").strip()
+        user = self.verify_access_token(token)
+        # The same JWT has already been verified by the configured Supabase project.
+        try:
+            _, payload, _ = token.split(".")
+            claims = json.loads(base64.b64decode(
+                payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True,
+            ))
+            if not isinstance(claims, dict) or str(UUID(claims["sub"])) != user["id"]:
+                raise ValueError("JWT subject does not match verified user")
+            login_id = UUID(claims["session_id"])
+            if not login_id.int:
+                raise ValueError("JWT session ID is missing")
+        except (KeyError, TypeError, ValueError, AttributeError, binascii.Error) as error:
+            raise AuthVerificationError("Invalid login session claims") from error
+        methods = claims.get("amr")
+        password_timestamps = [
+            entry["timestamp"] for entry in methods
+            if isinstance(entry, dict) and entry.get("method") == "password"
+            and type(entry.get("timestamp")) is int
+        ] if isinstance(methods, list) else []
+        return user, str(login_id), max(password_timestamps, default=None)
 
 
 def load_or_create_session_secret(configured_secret, secret_path):

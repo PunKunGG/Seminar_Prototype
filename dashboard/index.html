@@ -8,7 +8,6 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
     <link rel="stylesheet" href="style.css" />
   </head>
@@ -37,7 +36,7 @@
         >
           <div class="space-y-4">
             <div>
-              <label for="authEmail" class="mb-1.5 block text-sm font-medium text-slate-700">
+              <label id="authEmailLabel" for="authEmail" class="mb-1.5 block text-sm font-medium text-slate-700">
                 อีเมล
               </label>
               <input
@@ -53,20 +52,46 @@
               <label for="authPassword" class="mb-1.5 block text-sm font-medium text-slate-700">
                 รหัสผ่าน
               </label>
-              <input
-                id="authPassword"
-                name="password"
-                type="password"
-                autocomplete="current-password"
-                required
-                class="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-200"
-              />
+              <div class="relative">
+                <input
+                  id="authPassword"
+                  name="password"
+                  type="password"
+                  autocomplete="current-password"
+                  required
+                  class="w-full rounded-lg border border-slate-300 py-2.5 pl-3 pr-14 text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-200"
+                />
+                <button
+                  id="authPasswordToggle"
+                  type="button"
+                  class="group absolute inset-y-0 right-1 w-11 rounded-md text-slate-500 hover:text-slate-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-600"
+                  aria-controls="authPassword"
+                  aria-label="แสดงรหัสผ่าน"
+                  aria-pressed="false"
+                  title="แสดงรหัสผ่าน"
+                  hidden
+                >
+                  <svg class="mx-auto group-aria-pressed:hidden" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                  <svg class="mx-auto hidden group-aria-pressed:block" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.576 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" />
+                    <path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" />
+                    <path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" />
+                    <path d="m2 2 20 20" />
+                  </svg>
+                </button>
+              </div>
             </div>
           </div>
 
           <p id="authStatus" class="mt-4 min-h-5 text-sm text-slate-600" aria-live="polite">
             กำลังตรวจสอบการเข้าสู่ระบบ...
           </p>
+          <button id="authLogoutRetryBtn" type="button" class="mt-2 text-sm text-blue-700 underline" hidden>
+            ลองออกจากระบบอีกครั้ง
+          </button>
           <button
             id="authSubmitBtn"
             type="submit"
@@ -75,7 +100,7 @@
             เข้าสู่ระบบ
           </button>
         </form>
-        <p class="mt-4 text-center text-sm"><a class="text-blue-700 underline" href="privacy.html" target="_blank" rel="noopener" aria-label="ประกาศความเป็นส่วนตัว (ฉบับร่าง) เปิดในแท็บใหม่">ประกาศความเป็นส่วนตัว (ฉบับร่าง)</a></p>
+        <p class="mt-4 text-center text-sm"><a class="text-blue-700 underline" href="privacy.html">ประกาศความเป็นส่วนตัว (ฉบับร่าง)</a></p>
       </div>
     </section>
 
@@ -278,7 +303,7 @@
             <div class="flex w-full rounded-lg border border-gray-200 bg-white p-1 sm:w-auto" role="group" aria-label="ประเภทแหล่งภาพ">
               <button id="sourceModeVideoBtn" type="button" onclick="setSourceMode('video')"
                 class="flex-1 px-4 py-2 rounded-md text-sm font-medium sm:flex-none">วิดีโอ</button>
-              <button id="sourceModeWebcamBtn" type="button" onclick="setSourceMode('webcam')"
+              <button id="sourceModeWebcamBtn" type="button" hidden onclick="setSourceMode('webcam')"
                 class="flex-1 px-4 py-2 rounded-md text-sm font-medium sm:flex-none">เว็บแคม</button>
             </div>
             <div class="flex w-full rounded-lg border border-gray-200 bg-white p-1 sm:w-auto" role="group" aria-label="เลือกโหมดตรวจจับ">
@@ -321,7 +346,7 @@
             </div>
             <div id="videoSourcePanel" class="flex flex-wrap items-end gap-3">
               <div id="videoSourceSettings" class="flex w-full flex-wrap items-end gap-3">
-                <p class="w-full text-sm text-gray-600">ก่อนอัปโหลด โปรดอ่าน <a class="text-blue-700 underline" href="privacy.html" target="_blank" rel="noopener" aria-label="ประกาศความเป็นส่วนตัว (ฉบับร่าง) เปิดในแท็บใหม่">ประกาศความเป็นส่วนตัว (ฉบับร่าง)</a></p>
+                <p class="w-full text-sm text-gray-600">ก่อนอัปโหลด โปรดอ่าน <a class="text-blue-700 underline" href="privacy.html">ประกาศความเป็นส่วนตัว (ฉบับร่าง)</a></p>
                 <div class="min-w-0 w-full sm:w-auto">
                   <label for="recordingStartInput" class="block text-sm font-medium text-gray-700 mb-1">วันที่และเวลาเริ่มบันทึก</label>
                   <input id="recordingStartInput" type="datetime-local"
@@ -354,7 +379,7 @@
             </div>
           </div>
           <div class="mt-4 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t border-gray-100 pt-4">
-            <span id="sourceStatus" class="min-w-0 break-words text-xs text-gray-500">&#9675; รอเลือกเว็บแคมหรือคลิป</span>
+            <span id="sourceStatus" class="min-w-0 break-words text-xs text-gray-500">&#9675; รอแหล่งภาพ</span>
             <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
               <div>
                 <span class="text-gray-600">สถานะ:</span>
@@ -403,7 +428,7 @@
                     <div class="text-lg font-semibold">
                       ยังไม่ได้เลือกแหล่งภาพ
                     </div>
-                    <div class="text-sm text-gray-300 mt-1">
+                    <div id="feedSourceHint" class="text-sm text-gray-300 mt-1">
                       เลือกเว็บแคมหรืออัปโหลดคลิปเพื่อเริ่มวิเคราะห์
                     </div>
                   </div>
@@ -875,8 +900,9 @@
     <script src="auth.js" defer></script>
     <script src="report-pdf.js" defer></script>
     <footer class="flex flex-wrap justify-center gap-x-6 gap-y-2 px-6 py-4 text-center text-sm">
-      <a class="text-blue-700 underline" href="privacy.html" target="_blank" rel="noopener" aria-label="ประกาศความเป็นส่วนตัว (ฉบับร่าง) เปิดในแท็บใหม่">ประกาศความเป็นส่วนตัว (ฉบับร่าง)</a>
-      <a class="text-blue-700 underline" href="https://docs.google.com/forms/d/e/1FAIpQLScowfBAnUmocWb8tVBAe4bcj6PK6pXWvG3c3HEpdMvgCuA0Pg/viewform" target="_blank" rel="noopener noreferrer" aria-label="แบบสอบถามการใช้งาน เปิดในแท็บใหม่">แบบสอบถามการใช้งาน</a>
+      <a class="text-blue-700 underline" href="privacy.html">ประกาศความเป็นส่วนตัว (ฉบับร่าง)</a>
+      <a class="text-blue-700 underline" href="https://docs.google.com/forms/d/e/1FAIpQLSfoSGphTIHSn4U_OCapXasxSmUGo9fJHPtyrFm3oIxlxZfJkg/viewform" target="_blank" rel="noopener noreferrer" aria-label="แบบประเมินก่อนใช้ เปิดในแท็บใหม่">แบบประเมินก่อนใช้</a>
+      <a class="text-blue-700 underline" href="https://docs.google.com/forms/d/e/1FAIpQLSdBXXP5NiYynVQDuR3oQ7NFBXP1ANNwL7JSdInVR7_4VccZpA/viewform" target="_blank" rel="noopener noreferrer" aria-label="แบบประเมินหลังใช้ เปิดในแท็บใหม่">แบบประเมินหลังใช้</a>
     </footer>
     <script src="shared.js" defer></script>
     <script src="analysis-jobs.js" defer></script>

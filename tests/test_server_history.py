@@ -4,6 +4,7 @@ import sys
 import tempfile
 import types
 import threading
+import uuid
 from contextlib import closing
 import unittest
 from datetime import datetime, timezone
@@ -78,8 +79,16 @@ class SessionApiTests(unittest.TestCase):
             server.session_database.finish_session(session_id, duration_seconds=600)
 
     def setUp(self):
-        with self.client.session_transaction() as browser_session:
-            browser_session["auth_user"] = {"id": "teacher-a", "email": "teacher@example.com"}
+        self._seed_browser_login(self.client, "teacher-a")
+
+    def _seed_browser_login(self, client, owner):
+        login_id = str(uuid.uuid4())
+        self.server.session_database.update_login_session(
+            login_id, owner, self.server._auth_clock(), allow_create=True,
+        )
+        with client.session_transaction() as browser_session:
+            browser_session["auth_user"] = {"id": owner, "email": "teacher@example.com"}
+            browser_session["login_session_id"] = login_id
 
     def test_history_lists_only_owned_rounds(self):
         response = self.client.get("/api/sessions")
@@ -89,6 +98,129 @@ class SessionApiTests(unittest.TestCase):
             [item["id"] for item in response.json["sessions"]],
             ["owned"],
         )
+
+    def test_idle_login_boundary_activity_cookie_exchange_and_restart(self):
+        from session_database import LOGIN_IDLE_SECONDS, SessionDatabase
+
+        server = self.server
+        browser = server.app.test_client()
+        second = server.app.test_client()
+        a, b, fresh = (str(uuid.uuid4()) for _ in range(3))
+        start = 2_000_000_000
+        owner = {"id": "teacher-a", "email": "teacher@example.com"}
+        proof = {"a": (owner, a, start), "b": (owner, b, start), "fresh": (owner, fresh, start + LOGIN_IDLE_SECONDS)}
+        workers = {("owned", 1): {"active": True}}
+
+        def exchange(client, token):
+            return client.post("/api/auth/session", headers={"Authorization": f"Bearer {token}"})
+
+        with (patch.object(server, "_auth_clock", return_value=start) as clock,
+              patch.object(server.supabase_auth, "verify_login_session", side_effect=proof.__getitem__),
+              patch.object(server, "source_states", workers),
+              patch.object(server, "_stop_capture") as stop):
+            self.assertEqual(exchange(browser, "a").status_code, 200)
+            self.assertEqual(exchange(second, "b").status_code, 200)
+            clock.return_value = start + 59
+            for origin in (None, "null", "http://other.invalid", "http://localhost:1234"):
+                headers = {} if origin is None else {"Origin": origin}
+                self.assertEqual(second.post("/api/auth/activity", headers=headers).status_code, 403)
+            headers = {"Origin": "http://localhost"}
+            self.assertEqual(browser.post("/api/auth/activity", headers=headers).json["idle_expires_at"], start + LOGIN_IDLE_SECONDS)
+            clock.return_value = start + 60
+            self.assertEqual(browser.post("/api/auth/activity", headers=headers).json["idle_expires_at"], start + LOGIN_IDLE_SECONDS + 60)
+
+            clock.return_value = start + 56 * 60
+            self.assertEqual(browser.get("/api/auth/me", headers={"X-ClassMood-Login": b}).status_code, 401)
+            browser.delete_cookie("classmood_session")
+            self.assertEqual(browser.get("/api/auth/me").json["code"], "AUTH_REQUIRED")
+            self.assertEqual(exchange(browser, "a").status_code, 200)
+
+            clock.return_value = start + LOGIN_IDLE_SECONDS - 1
+            self.assertEqual(second.get("/api/sessions").status_code, 200)
+            self.assertEqual(exchange(second, "b").status_code, 200)
+            clock.return_value += 1
+            # Reopening SQLite simulates the persistence side of a Flask restart.
+            with patch.object(server, "session_database", SessionDatabase(server.session_database.path)):
+                for path in ("/api/auth/me", "/api/export/owned", "/api/sessions/owned/video",
+                             "/api/evidence/owned/image.jpg", "/api/stream/owned/1"):
+                    denied = second.get(path)
+                    self.assertEqual((denied.status_code, denied.json["code"]), (401, "AUTH_IDLE_EXPIRED"))
+                self.assertEqual(second.post("/api/auth/activity", headers=headers).json["code"], "AUTH_IDLE_EXPIRED")
+                self.assertEqual(exchange(second, "b").json["code"], "AUTH_IDLE_EXPIRED")
+                self.assertEqual(browser.get("/api/export/owned").status_code, 200)
+                self.assertEqual(exchange(second, "fresh").status_code, 200)
+                self.assertEqual(second.get("/api/export/owned").status_code, 200)
+                self.assertEqual(second.get("/api/export/foreign").status_code, 404)
+            stop.assert_not_called()
+            self.assertTrue(workers[("owned", 1)]["active"])
+
+    def test_fresh_password_and_revoked_identity_cannot_be_replayed(self):
+        from auth_service import AuthServiceUnavailable
+
+        server = self.server
+        start = 2_000_000_000
+        owner = {"id": "teacher-a"}
+        proof = {str(age): (owner, str(uuid.uuid4()), None if age is None else start - age)
+                 for age in (-1, 0, 299, 300, 301, None)}
+
+        def verify(token):
+            if token == "offline":
+                raise AuthServiceUnavailable()
+            return proof[token]
+
+        def exchange(client, token):
+            return client.post("/api/auth/session", headers={"Authorization": f"Bearer {token}"})
+
+        with (patch.object(server, "_auth_clock", return_value=start),
+              patch.object(server.supabase_auth, "verify_login_session", side_effect=verify)):
+            for token, expected in (("-1", 401), ("301", 401), ("None", 401), ("299", 200), ("300", 200), ("offline", 503)):
+                with self.subTest(token=token):
+                    self.assertEqual(exchange(server.app.test_client(), token).status_code, expected)
+            browser = server.app.test_client()
+            self.assertEqual(exchange(browser, "0").status_code, 200)
+            cookie = browser.get_cookie("classmood_session").value
+            self.assertEqual(browser.post("/api/auth/logout", headers={"Origin": "http://other.invalid"}).status_code, 403)
+            self.assertEqual(browser.get("/api/auth/me").status_code, 200)
+            self.assertEqual(browser.post("/api/auth/logout").status_code, 200)
+            browser.set_cookie("classmood_session", cookie)
+            self.assertEqual(browser.get("/api/sessions").json["code"], "AUTH_REAUTH_REQUIRED")
+            self.assertEqual(exchange(browser, "0").json["code"], "AUTH_REAUTH_REQUIRED")
+
+    def test_legacy_cookie_cannot_skip_login_session_check(self):
+        browser = self.server.app.test_client()
+        with browser.session_transaction() as cookie:
+            cookie["auth_user"] = {"id": "teacher-a"}
+        self.assertEqual(browser.get("/api/sessions").status_code, 401)
+
+    def test_open_mjpeg_stops_sending_frames_after_idle_expiry_without_stopping_capture(self):
+        from session_database import LOGIN_IDLE_SECONDS
+
+        server = self.server
+        browser = server.app.test_client()
+        start = 2_000_000_000
+        closed = []
+
+        def frames(*_args):
+            try:
+                yield b"before expiry"
+                yield b"after expiry"
+            finally:
+                closed.append(True)
+
+        with (patch.object(server, "_auth_clock", return_value=start) as clock,
+              patch.object(server.time, "monotonic", side_effect=(100, 106)),
+              patch.object(server, "_gen_mjpeg", side_effect=frames),
+              patch.object(server, "_stop_capture") as stop):
+            self._seed_browser_login(browser, "teacher-a")
+            clock.return_value = start + LOGIN_IDLE_SECONDS - 1
+            response = browser.get("/api/stream/owned/1", buffered=False)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(next(response.response), b"before expiry")
+            clock.return_value += 1
+            self.assertEqual(list(response.response), [])
+            response.close()
+            self.assertEqual(closed, [True])
+            stop.assert_not_called()
 
     def test_report_is_available_without_downloading_and_foreign_report_is_hidden(self):
         own = self.client.get("/api/export/owned")
@@ -346,8 +478,7 @@ class SessionApiTests(unittest.TestCase):
 
     def test_video_upload_cannot_be_started_by_another_account_even_with_its_path_and_id(self):
         uploaded = self._upload_video()
-        with self.client.session_transaction() as browser_session:
-            browser_session["auth_user"] = {"id": "teacher-b"}
+        self._seed_browser_login(self.client, "teacher-b")
         with (
             patch.object(sys.modules["cv2"], "VideoCapture", create=True) as capture,
             patch.object(self.server, "_start_capture") as start,
@@ -464,8 +595,7 @@ class SessionApiTests(unittest.TestCase):
         admitted = threading.Event()
         lookup = database.get_session
         other = self.server.app.test_client()
-        with other.session_transaction() as browser_session:
-            browser_session["auth_user"] = {"id": "teacher-b"}
+        self._seed_browser_login(other, "teacher-b")
 
         def before_start(value):
             result = lookup(value)
@@ -522,6 +652,7 @@ class SessionApiTests(unittest.TestCase):
         database.upsert_session("upgrade-delete-test", name="Upgrade test", owner_id="teacher-a", room_name="Lab",
                                 course_name="AI", source_type="video", source_label="test.mp4")
         with patch.object(self.server, "session_database", database):
+            self._seed_browser_login(self.client, "teacher-a")
             response = self.client.delete("/api/sessions/upgrade-delete-test")
             self.assertEqual(response.status_code, 200)
             self.assertEqual(self.client.get("/api/export/upgrade-delete-test").status_code, 404)
@@ -605,8 +736,7 @@ class SessionApiTests(unittest.TestCase):
         item = next(item for item in self.client.get("/api/sessions").json["sessions"] if item["id"] == session_id)
         self.assertTrue(item["deletion_pending"])
         self.assertTrue(item["can_delete"])
-        with self.client.session_transaction() as browser_session:
-            browser_session["auth_user"] = {"id": "teacher-b"}
+        self._seed_browser_login(self.client, "teacher-b")
         self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 404)
         self.setUp()
         self.assertEqual(self.client.delete(f"/api/sessions/{session_id}").status_code, 200)
@@ -833,6 +963,31 @@ class SessionApiTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/sessions/bound-video/video").status_code, 404)
             os.remove(path)
             self.assertEqual(self.client.get("/api/export/bound-video").json["video_evidence"]["reason"], "missing")
+
+    def test_open_video_range_stops_when_the_login_is_revoked(self):
+        from video_evidence import bind_video_source
+
+        server = self.server
+        path = os.path.join(self.directory.name, "login-bound-range.mp4")
+        with open(path, "wb") as output:
+            output.write(b"a" * 32768)
+        server.session_database.upsert_session("login-bound-range", name="Bound", owner_id="teacher-a",
+                                               room_name="Lab", course_name="AI", source_type="video",
+                                               source_label="login-bound-range.mp4", video_source_binding=bind_video_source(path))
+        self.addCleanup(self._delete_test_session, "login-bound-range")
+        config = replace(server.CONFIG, video_source_dirs=(self.directory.name,))
+        browser = server.app.test_client()
+        self._seed_browser_login(browser, "teacher-a")
+        with (patch.object(server, "CONFIG", config), patch.object(server.time, "monotonic", side_effect=(100, 106))):
+            response = browser.get("/api/sessions/login-bound-range/video", headers={"Range": "bytes=0-20000"}, buffered=False)
+            try:
+                self.assertEqual(response.status_code, 206)
+                first_chunk = next(response.response)
+                self.assertTrue(0 < len(first_chunk) < 20001)
+                self.assertEqual(browser.post("/api/auth/logout").status_code, 200)
+                self.assertEqual(list(response.response), [])
+            finally:
+                response.close()
 
     def test_video_availability_is_recomputed_for_archived_reports_and_unbound_sources(self):
         archive = types.SimpleNamespace(get_report=lambda owner, session_id: {"lab_id": session_id, "video_evidence": {"available": True}})

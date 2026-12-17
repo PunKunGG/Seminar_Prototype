@@ -6,6 +6,7 @@ let currentCourseName = "";
 let currentRecordingStart = "";
 let currentAnalysisInterval = 30;
 let selectedSourceMode = "video";
+let webcamEnabled = true;
 let useBehaviorMode = true; // ✅ เปิดโหมดวิเคราะห์พฤติกรรมเป็นค่าเริ่มต้น
 let liveFeedInterval = null;
 let lastAlertId = 0; // ID สุดท้ายที่ได้รับเพื่อหลีกเอา alert ซ้ำ
@@ -27,7 +28,7 @@ function apiUrl(path) {
 }
 
 function apiFetch(path, options = {}) {
-  return fetch(apiUrl(path), {
+  return (window.classMoodAuthFetch || fetch)(apiUrl(path), {
     ...options,
     credentials: "include",
   });
@@ -862,6 +863,7 @@ function normalizeAnalysisIntervalInput() {
 }
 
 function setSourceMode(mode) {
+  if (mode === "webcam" && !webcamEnabled) return;
   const nextMode = mode === "webcam" ? "webcam" : "video";
   const pending = sourceOperation?.sessionId === currentLab && sourceOperation.camId === currentCamera;
   if (nextMode !== selectedSourceMode && (activeSources.has(_srcKey(currentLab, currentCamera)) || pending)) {
@@ -872,7 +874,7 @@ function setSourceMode(mode) {
 }
 
 function renderSourceMode(mode) {
-  selectedSourceMode = mode === "webcam" ? "webcam" : "video";
+  selectedSourceMode = mode === "webcam" && webcamEnabled ? "webcam" : "video";
   document.getElementById("webcamSourcePanel")?.classList.toggle(
     "hidden", selectedSourceMode !== "webcam",
   );
@@ -891,6 +893,16 @@ function renderSourceMode(mode) {
       : "flex-1 px-4 py-2 rounded-md text-sm font-medium bg-white text-gray-700 hover:bg-gray-100 sm:flex-none";
     button.setAttribute("aria-pressed", String(active));
   }
+}
+
+function setWebcamEnabled(enabled) {
+  webcamEnabled = enabled !== false;
+  const button = document.getElementById("sourceModeWebcamBtn");
+  if (button) button.hidden = !webcamEnabled;
+  setTextIfPresent("feedSourceHint", webcamEnabled
+    ? "เลือกเว็บแคมหรืออัปโหลดคลิปเพื่อเริ่มวิเคราะห์"
+    : "อัปโหลดคลิปเพื่อเริ่มวิเคราะห์");
+  renderSourceMode(selectedSourceMode);
 }
 
 function resetDashboardState() {
@@ -1774,6 +1786,7 @@ function showToast(message, type = "info", sessionId = null) {
  * @param {string|null} displayLabel - label ที่แสดงใน UI
  */
 async function setVideoSource(labId, camId, source, displayLabel = null, operation = null) {
+  if (!webcamEnabled && typeof source === "number") return;
   if (!labId) {
     showToast("กรุณาเริ่มรอบวิเคราะห์ก่อน", "warning");
     return;
@@ -1843,7 +1856,7 @@ async function setVideoSource(labId, camId, source, displayLabel = null, operati
 function _updateSourceStatus(labId, camId, srcLabel) {
   const text = srcLabel
     ? `● Live: ${srcLabel}`
-    : "○ รอเลือกเว็บแคมหรือคลิป";
+    : webcamEnabled ? "○ รอเลือกเว็บแคมหรือคลิป" : "○ รออัปโหลดคลิป";
   const className = srcLabel
     ? "text-xs font-medium text-green-600"
     : "text-xs text-gray-500";
@@ -1859,6 +1872,7 @@ function setSourceStatusText(text, className = "text-xs text-gray-500") {
 
 // ฟังก์ชันสำหรับปุ่มใน UI
 function connectWebcam() {
+  if (!webcamEnabled) return;
   if (sessionCompleted) {
     showToast("รอบนี้จบแล้ว กรุณาสร้างรอบใหม่", "warning");
     return;

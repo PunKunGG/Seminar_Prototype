@@ -4,11 +4,13 @@
 
 Use the dashboard's existing typography, blue selected controls, white/gray operational surfaces, green report actions, and established spacing. Preserve native buttons, forms, tables, focus rings, and responsive overflow. Do not introduce marketing layouts or a new component library.
 
+Mask the login password by default and when submitted. A keyboard-accessible eye toggle inside the field reveals or masks the current value without submitting the form; expose its pressed state and keep its focus indicator visible.
+
 ## Privacy Notice
 
 Provide a standalone Thai draft notice accessible before login, with links from login, video upload and footer. Use a quiet, readable single-column layout, clear draft and pending approval status, visible keyboard focus, responsive wrapping, and no external assets or dependencies on the notice page. Report storage and authentication configuration only when the public config is complete and internally consistent; otherwise state that it cannot be verified. Do not present the notice as consent or require a checkbox.
 
-Place the optional survey link beside the notice in the footer. Both links open in a new tab without interrupting analysis; allow them to wrap on narrow screens. Use the respondent URL, not the form editor or an embedded form.
+Open the notice in the current tab and provide a link back to the dashboard. Place the optional before-use and after-use assessment links beside it in the footer; only these external links open in a new tab. Allow all three links to wrap on narrow screens. Use distinct respondent URLs, not form editors or embeds.
 
 ## Reports
 
@@ -45,3 +47,10 @@ History provides a per-round delete action, disabled with a localized reason whe
 After a failed stop/save verification, retain a pending-verification status and a retry action in the history band and analysis controls. Escape/Stay dismisses only the dialog, not the pending lock. Leaving that analysis asks again, for video as well as webcam, until terminal saving is verified; ordinary running-video navigation is unchanged.
 
 For a bound video, show the clip name and recording start as read-only labelled details in place of the upload form. Restore these details on return or refresh, using the browser's local time for the saved timestamp. Stack details on mobile and allow long filenames to wrap. Source setup remains editable only for an unbound round; restoring the selected mode must not show the warning reserved for an actual source change.
+
+## Privacy notice authentication status
+
+The Thai notice displays the reported authentication mode, including locally stored password hashes and the seven-day inactivity window for local authentication. Older enabled-only responses remain supported. Unknown or contradictory settings show an unverified status. The draft assigns deployers responsibility for publishing a contact and confirming retention and request handling; it does not certify legal compliance.
+## Docker Local Profile
+
+The Docker profile uses the same dashboard and local login behavior. Do not offer camera capture in Docker; retain file-based analysis and existing responsive and accessibility rules. The browser accesses the loopback origin on the configured host port. External CDN resources and optional Forms links remain external.

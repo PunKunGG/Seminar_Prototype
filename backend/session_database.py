@@ -12,6 +12,9 @@ from datetime import datetime, timedelta
 from person_tracking import ATTENTIVE_BEHAVIORS, BEHAVIOR_KEYS
 from report_qualification import QUALIFICATION_TOLERANCE_SECONDS
 
+LOGIN_IDLE_SECONDS = 7 * 24 * 60 * 60
+LOGIN_ACTIVITY_INTERVAL = 60
+
 
 _SESSION_METADATA_SELECT = """
     SELECT
@@ -228,6 +231,13 @@ class SessionDatabase:
                     state TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS login_sessions (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    owner_id TEXT NOT NULL,
+                    last_activity INTEGER NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('active', 'expired', 'revoked'))
+                );
                 """
             )
             previous_deletion_columns = {
@@ -262,6 +272,117 @@ class SessionDatabase:
                 "CREATE INDEX IF NOT EXISTS idx_sessions_owner_created "
                 "ON class_sessions(owner_id, created_at)"
             )
+
+    @staticmethod
+    def _login_session_state(connection, login_id, owner_id, now):
+        row = connection.execute(
+            "SELECT owner_id, last_activity, state FROM login_sessions WHERE id = ?",
+            (login_id,),
+        ).fetchone()
+        if not row:
+            return "missing", None
+        if row["owner_id"] != owner_id:
+            return "invalid", None
+        deadline = row["last_activity"] + LOGIN_IDLE_SECONDS
+        if row["state"] != "active":
+            return row["state"], deadline
+        return ("due" if now >= deadline else "active"), deadline
+
+    def login_session_status(self, login_id, owner_id, now):
+        with self._connection() as connection:
+            state, deadline = self._login_session_state(connection, login_id, owner_id, now)
+        if state == "due":
+            return self.update_login_session(login_id, owner_id, now)
+        return state, deadline
+
+    def update_login_session(self, login_id, owner_id, now, *, allow_create=False, activity=False):
+        with self._write_lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            state, deadline = self._login_session_state(connection, login_id, owner_id, now)
+            if state == "missing" and allow_create:
+                connection.execute(
+                    "INSERT INTO login_sessions (id, owner_id, last_activity, state) VALUES (?, ?, ?, 'active')",
+                    (login_id, owner_id, now),
+                )
+                return "active", now + LOGIN_IDLE_SECONDS
+            if state == "due":
+                connection.execute("UPDATE login_sessions SET state = 'expired' WHERE id = ?", (login_id,))
+                return "expired", deadline
+            if state == "active" and activity and now >= deadline - LOGIN_IDLE_SECONDS + LOGIN_ACTIVITY_INTERVAL:
+                connection.execute("UPDATE login_sessions SET last_activity = ? WHERE id = ?", (now, login_id))
+                return "active", now + LOGIN_IDLE_SECONDS
+            return state, deadline
+
+    def revoke_login_session(self, login_id, owner_id, now):
+        with self._write_lock, self._connection() as connection:
+            connection.execute(
+                "INSERT INTO login_sessions (id, owner_id, last_activity, state) VALUES (?, ?, ?, 'revoked') "
+                "ON CONFLICT (id) DO UPDATE SET state = 'revoked' "
+                "WHERE login_sessions.owner_id = excluded.owner_id AND login_sessions.state = 'active'",
+                (login_id, owner_id, now),
+            )
+
+    def initialize_local_accounts(self):
+        with self._write_lock, self._connection() as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS local_account (
+                    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                    id TEXT NOT NULL UNIQUE,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    credential_version INTEGER NOT NULL DEFAULT 1,
+                    attempt_window INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+
+    def has_local_account(self):
+        with self._connection() as connection:
+            return connection.execute("SELECT 1 FROM local_account WHERE slot = 1").fetchone() is not None
+
+    def create_local_account(self, user_id, username, password_hash):
+        with self._write_lock, self._connection() as connection:
+            return connection.execute(
+                "INSERT INTO local_account (slot, id, username, password_hash) VALUES (1, ?, ?, ?) "
+                "ON CONFLICT (slot) DO NOTHING", (user_id, username, password_hash),
+            ).rowcount == 1
+
+    def reserve_local_login_attempt(self, now):
+        with self._write_lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            account = connection.execute("SELECT * FROM local_account WHERE slot = 1").fetchone()
+            if not account:
+                return None, 0
+            elapsed = now - account["attempt_window"]
+            if 0 <= elapsed < 60:
+                if account["attempts"] >= 5:
+                    return None, 60 - elapsed
+                connection.execute("UPDATE local_account SET attempts = attempts + 1 WHERE slot = 1")
+            else:
+                connection.execute("UPDATE local_account SET attempt_window = ?, attempts = 1 WHERE slot = 1", (now,))
+            return dict(account), 0
+
+    def start_local_login(self, login_id, user_id, credential_version, now):
+        with self._write_lock, self._connection() as connection:
+            return connection.execute(
+                "INSERT INTO login_sessions (id, owner_id, last_activity, state) "
+                "SELECT ?, id, ?, 'active' FROM local_account WHERE id = ? AND credential_version = ?",
+                (login_id, now, user_id, credential_version),
+            ).rowcount == 1
+
+    def reset_local_password(self, password_hash):
+        with self._write_lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            changed = connection.execute(
+                "UPDATE local_account SET password_hash = ?, credential_version = credential_version + 1, "
+                "attempt_window = 0, attempts = 0 WHERE slot = 1", (password_hash,),
+            ).rowcount == 1
+            if changed:
+                connection.execute(
+                    "UPDATE login_sessions SET state = 'revoked' "
+                    "WHERE owner_id = (SELECT id FROM local_account WHERE slot = 1) AND state = 'active'",
+                )
+            return changed
 
     def _catalog_id(self, connection, table, name):
         clean_name = _clean_text(name, "ไม่ระบุ", 100)

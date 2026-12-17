@@ -17,6 +17,8 @@ DEFAULT_VIDEO_EXTENSIONS = frozenset({
     ".webm",
 })
 ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+LOCAL_AUTH_ENV = "CLASSMOOD_AUTH_MODE"
+LOCAL_MUTATION_LOCK = "auth-mutation.lock"
 
 
 def load_env_file(path, environ=None):
@@ -93,6 +95,17 @@ def _absolute_path(value):
     return os.path.abspath(os.path.expanduser(value))
 
 
+def _local_runtime_paths(base_dir):
+    root = os.path.join(os.path.realpath(base_dir), "local_data")
+    for name in ("", "evidence", "video_sources", "classmood.db", "classmood.db-wal", "classmood.db-shm",
+                 "classmood.db-journal", "stats.json", "stats.json.tmp", "session_secret", LOCAL_MUTATION_LOCK):
+        path = os.path.join(root, name) if name else root
+        if (os.path.normcase(os.path.realpath(path)) != os.path.normcase(path) or os.path.islink(path)
+                or (os.path.isfile(path) and os.stat(path).st_nlink > 1)):
+            raise ValueError("Local auth data must not use linked paths")
+    return root
+
+
 def _supabase_settings(environment):
     url = environment.get("SUPABASE_URL", "").strip().rstrip("/")
     publishable_key = environment.get(
@@ -151,6 +164,7 @@ class AppConfig:
     max_history: int
     cache_ttl: float
     max_webcam_index: int
+    webcam_enabled: bool
     max_video_upload_mb: int
     annotated_stream_fps: int
     context_detection_enabled: bool
@@ -177,6 +191,7 @@ class AppConfig:
     supabase_server_key: str
     archive_enabled: bool
     supabase_auth_enabled: bool
+    local_auth_enabled: bool
     session_secret: str
     session_secret_file: str
     session_cookie_secure: bool
@@ -184,32 +199,49 @@ class AppConfig:
     port: int
     debug: bool
 
+    @property
+    def auth_mode(self):
+        if self.local_auth_enabled:
+            return "local"
+        return "supabase" if self.supabase_auth_enabled else "disabled"
+
+    @property
+    def auth_enabled(self):
+        return self.local_auth_enabled or self.supabase_auth_enabled
+
 
 def load_config(base_dir=None, environ=None):
     resolved_base = _absolute_path(
         base_dir or os.path.dirname(os.path.abspath(__file__)),
     )
     project_root = _absolute_path(os.path.join(resolved_base, os.pardir))
-    data_dir = os.path.join(resolved_base, "data")
     if environ is None:
         environment = dict(os.environ)
-        load_env_file(os.path.join(project_root, ".env"), environment)
     else:
-        environment = environ
-
-    supabase_url, supabase_publishable_key, auth_enabled = (
-        _supabase_settings(environment)
-    )
-    supabase_server_key = (
-        environment.get("SUPABASE_SECRET_KEY")
-        or environment.get("SUPABASE_SERVICE_ROLE_KEY")
-        or ""
-    ).strip()
-    if supabase_server_key and not auth_enabled:
-        raise ValueError("Supabase server key requires Supabase Auth settings")
-    archive_enabled = env_flag("CLASSMOOD_ARCHIVE_ENABLED", False, environment)
-    if archive_enabled and (not auth_enabled or not supabase_server_key):
-        raise ValueError("Cloud archive requires Supabase Auth and a server-only key")
+        environment = dict(environ)
+    mode = environment.get(LOCAL_AUTH_ENV, "").strip().lower()
+    if mode not in {"", "local"}:
+        raise ValueError(f"{LOCAL_AUTH_ENV} must be 'local' or unset")
+    local_auth = mode == "local"
+    if local_auth:
+        data_dir = _local_runtime_paths(resolved_base)
+        supabase_url = supabase_publishable_key = supabase_server_key = ""
+        auth_enabled = archive_enabled = False
+    else:
+        if environ is None:
+            load_env_file(os.path.join(project_root, ".env"), environment)
+        if environment.get(LOCAL_AUTH_ENV, "").strip():
+            raise ValueError(f"Set {LOCAL_AUTH_ENV} in the shell, not in .env")
+        data_dir = os.path.join(resolved_base, "data")
+        supabase_url, supabase_publishable_key, auth_enabled = _supabase_settings(environment)
+        supabase_server_key = (
+            environment.get("SUPABASE_SECRET_KEY") or environment.get("SUPABASE_SERVICE_ROLE_KEY") or ""
+        ).strip()
+        if supabase_server_key and not auth_enabled:
+            raise ValueError("Supabase server key requires Supabase Auth settings")
+        archive_enabled = env_flag("CLASSMOOD_ARCHIVE_ENABLED", False, environment)
+        if archive_enabled and (not auth_enabled or not supabase_server_key):
+            raise ValueError("Cloud archive requires Supabase Auth and a server-only key")
 
     allowed_origins = tuple(
         origin.strip()
@@ -231,6 +263,9 @@ def load_config(base_dir=None, environ=None):
         source_dirs = (
             _absolute_path(os.path.join(resolved_base, "video_sources")),
         )
+    if local_auth:
+        allowed_origins = ()
+        source_dirs = (os.path.join(data_dir, "video_sources"),)
 
     sample_interval = max(
         15,
@@ -259,23 +294,23 @@ def load_config(base_dir=None, environ=None):
         allowed_origins=allowed_origins,
         data_dir=data_dir,
         stats_file=os.path.join(data_dir, "stats.json"),
-        session_database_file=environment.get(
+        session_database_file=os.path.join(data_dir, "classmood.db") if local_auth else environment.get(
             "CLASSMOOD_DATABASE_PATH",
             os.path.join(data_dir, "classmood.db"),
         ),
-        evidence_dir=_absolute_path(environment.get(
+        evidence_dir=os.path.join(data_dir, "evidence") if local_auth else _absolute_path(environment.get(
             "CLASSMOOD_EVIDENCE_DIR",
             os.path.join(data_dir, "evidence"),
         )),
         video_extensions=DEFAULT_VIDEO_EXTENSIONS,
         video_source_dirs=source_dirs,
         video_upload_dir=source_dirs[0],
-        allow_remote_source_control=env_flag(
+        allow_remote_source_control=not local_auth and env_flag(
             "CLASSMOOD_ALLOW_REMOTE_SOURCE_CONTROL",
             False,
             environment,
         ),
-        allow_any_video_path=env_flag(
+        allow_any_video_path=not local_auth and env_flag(
             "CLASSMOOD_ALLOW_ANY_VIDEO_PATH",
             False,
             environment,
@@ -285,6 +320,7 @@ def load_config(base_dir=None, environ=None):
             env_int("CLASSMOOD_MAX_HISTORY", 1200, environment),
         ),
         cache_ttl=4.0,
+        webcam_enabled=not env_flag("CLASSMOOD_VIDEO_ONLY", False, environment),
         max_webcam_index=env_int(
             "CLASSMOOD_MAX_WEBCAM_INDEX",
             9,
@@ -445,22 +481,23 @@ def load_config(base_dir=None, environ=None):
         supabase_server_key=supabase_server_key,
         archive_enabled=archive_enabled,
         supabase_auth_enabled=auth_enabled,
-        session_secret=environment.get(
+        local_auth_enabled=local_auth,
+        session_secret="" if local_auth else environment.get(
             "CLASSMOOD_SESSION_SECRET",
             "",
         ).strip(),
-        session_secret_file=_absolute_path(environment.get(
+        session_secret_file=os.path.join(data_dir, "session_secret") if local_auth else _absolute_path(environment.get(
             "CLASSMOOD_SESSION_SECRET_FILE",
             os.path.join(data_dir, "session_secret"),
         )),
-        session_cookie_secure=env_flag(
+        session_cookie_secure=not local_auth and env_flag(
             "CLASSMOOD_SESSION_COOKIE_SECURE",
             False,
             environment,
         ),
-        host=environment.get("CLASSMOOD_HOST", "127.0.0.1"),
-        port=env_int("CLASSMOOD_PORT", 5000, environment),
-        debug=env_flag("CLASSMOOD_DEBUG", False, environment),
+        host="127.0.0.1" if local_auth else environment.get("CLASSMOOD_HOST", "127.0.0.1"),
+        port=env_int("CLASSMOOD_PORT", 8088 if local_auth else 5000, environment),
+        debug=not local_auth and env_flag("CLASSMOOD_DEBUG", False, environment),
     )
 
 

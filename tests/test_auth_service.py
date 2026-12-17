@@ -1,9 +1,11 @@
+import base64
 import io
+import json
 import os
 import sys
 import tempfile
 import unittest
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -12,6 +14,7 @@ if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
 from auth_service import (
+    AuthServiceUnavailable,
     AuthVerificationError,
     SupabaseAuthService,
     load_or_create_session_secret,
@@ -33,6 +36,42 @@ class FakeResponse:
 
 
 class SupabaseAuthServiceTests(unittest.TestCase):
+    def test_login_claims_are_bound_to_the_verified_token_and_user(self):
+        owner = "12345678-1234-5678-1234-567812345678"
+        login_id = "12345678-1234-5678-1234-111111111111"
+        seen = []
+
+        def opener(request, timeout):
+            seen.append(request.get_header("Authorization"))
+            return FakeResponse(json.dumps({"id": owner}).encode())
+
+        service = SupabaseAuthService("https://example.supabase.co", "test", opener=opener)
+
+        def jwt(**claims):
+            return "head." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".sig"
+
+        token = jwt(sub=owner, session_id=login_id, iat=500,
+                    amr=[{"method": "password", "timestamp": 100}, {"method": "token_refresh", "timestamp": 500}])
+        user, result_id, password_at = service.verify_login_session(token)
+        self.assertEqual(seen, [f"Bearer {token}"])
+        self.assertEqual((user["id"], result_id, password_at), (owner, login_id, 100))
+        for amr in (None, "password", [{"method": "password", "timestamp": True}],
+                    [{"method": "password", "timestamp": "500"}], [{"method": "token_refresh", "timestamp": 500}]):
+            with self.subTest(amr=amr):
+                self.assertIsNone(service.verify_login_session(jwt(sub=owner, session_id=login_id, amr=amr))[2])
+        for claims in ({"sub": login_id, "session_id": login_id}, {"sub": owner},
+                       {"sub": owner, "session_id": "invalid"}):
+            with self.subTest(claims=claims), self.assertRaises(AuthVerificationError):
+                service.verify_login_session(jwt(**claims))
+
+    def test_network_failure_is_not_token_rejection(self):
+        def unavailable(*_args, **_kwargs):
+            raise URLError("offline")
+
+        service = SupabaseAuthService("https://example.supabase.co", "test", opener=unavailable)
+        with self.assertRaises(AuthServiceUnavailable):
+            service.verify_login_session("token")
+
     def test_verifies_user_through_supabase_auth_endpoint(self):
         requests = []
 

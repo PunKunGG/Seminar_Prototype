@@ -63,6 +63,23 @@ function fixture() {
   return { context, element, calls, run, job, location, intervals, reportLoader, emitDocument };
 }
 
+test("webcam capability blocks selection, restoration and source starts", async () => {
+  const f = fixture();
+  f.run("setWebcamEnabled(false); setSourceMode('webcam'); renderSourceMode('webcam'); connectWebcam()");
+  await f.run("setVideoSource('round', 1, 0)");
+  assert.equal(f.element("sourceModeWebcamBtn").hidden, true);
+  assert.equal(f.element("webcamSourcePanel").classList.contains("hidden"), true);
+  assert.equal(f.element("videoSourcePanel").classList.contains("hidden"), false);
+  f.run("_updateSourceStatus(null, null, null)");
+  assert.equal(f.element("sourceStatus").textContent, "○ รออัปโหลดคลิป");
+  assert.equal(f.element("feedSourceHint").textContent, "อัปโหลดคลิปเพื่อเริ่มวิเคราะห์");
+  assert.equal(f.run("selectedSourceMode"), "video");
+  assert.equal(f.calls.length, 0);
+  f.run("setWebcamEnabled(true); renderSourceMode('webcam')");
+  assert.equal(f.element("sourceModeWebcamBtn").hidden, false);
+  assert.equal(f.run("selectedSourceMode"), "webcam");
+});
+
 test("starting a round keeps every unread terminal notice and only prunes acknowledged jobs", () => {
   const f = fixture();
   for (const status of ["completed", "stopped", "interrupted", "failed"]) {

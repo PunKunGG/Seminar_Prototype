@@ -359,6 +359,7 @@ document.addEventListener("classmood:locked", () => {
   sessionDeleteRequest = null;
   document.getElementById("sessionDeleteDialog")?.close();
   deletedAnalysisSessions.clear();
+  document.getElementById("evidenceDialog")?.close();
   if (typeof closeVideoEvidence === "function") closeVideoEvidence();
   appReady = false;
   appRouteVersion += 1;
@@ -369,6 +370,9 @@ document.addEventListener("classmood:locked", () => {
   reportSessionId = "";
   reportReturnHash = "#history";
   sessionHistoryState.sessions = [];
+  for (const id of ["reportTrackingRows", "reportBehaviorEventRows", "reportTimelineBody"]) {
+    document.getElementById(id)?.replaceChildren();
+  }
   document.getElementById("reportContent")?.classList.add("hidden");
   document.getElementById("reportDownloadActions")?.classList.add("hidden");
   setTextIfPresent("reportPageTitle", "รายงานรอบวิเคราะห์");

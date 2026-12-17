@@ -2,17 +2,29 @@
 
 ## Existing Boundaries
 
+Explicit `CLASSMOOD_AUTH_MODE=local` uses a single local account with a stable owner ID and password hash. Runtime data is confined to `backend/local_data/`; this profile ignores root `.env` and Supabase keys. No report migration or changes to old data occur. Password reset revokes sessions. Existing installations retain their default configuration.
+
+`GET /api/config` exposes `auth.enabled` and `auth.mode` (`local`, `supabase`, or `disabled`). Consumers also accept older responses containing only `enabled`, interpreting true as Supabase and false as disabled.
+
 - `backend/server.py` is a Flask application serving the dashboard and authenticated APIs. OpenCV reads local files or server-connected webcams. YOLO pose/object inference and session tracking run on the server.
 - `dashboard/` uses HTML, CSS, and JavaScript without a frontend framework. Native dialogs present small evidence tools; reports are separate views. Browser-side exporters produce PDF, CSV, and Excel.
 - SQLite stores rounds, tracks, behavior events, observed-segment JSON, time buckets, and image metadata. A local evidence store owns JPEG files. Runtime data and uploaded videos are ignored by Git.
 - Pose-derived portraits exclude masked `(0, 0)` and out-of-frame keypoints, even when confidence is above threshold. Insufficient head/shoulder geometry retains the original person image; this does not add facial detection or alter behavior classification.
-- Supabase Auth verifies login. `CLASSMOOD_ARCHIVE_ENABLED` defaults to false, so the archive adapter is not constructed even if a server key remains configured. This local profile does not read or write cloud reports/images or schedule automatic sync. Legacy opt-in requires the flag plus valid Auth/server-key settings. Existing cloud copies are not deleted; Auth and dashboard CDNs still use external services. Server credentials never reach the browser.
+- Supabase verifies login only in the legacy Supabase profile. `CLASSMOOD_ARCHIVE_ENABLED` defaults to false and only takes effect in that profile with valid Auth and server-key settings. The local authentication profile does not contact Supabase. Existing cloud copies are not deleted; the dashboard still uses external CDNs. Server credentials never reach the browser.
+
+## Login Session Lifetime
+
+Each browser has an independent login session. SQLite tracks the last foreground entry or real input; automatic token refresh and polling do not extend the seven-day idle window. Legacy Supabase exchanges can renew their 55-minute cookie without renewing inactivity. Local login uses a separate HttpOnly cookie, refreshed only when the server records qualifying activity; Flask enforces the deadline independently of the cookie's lifetime. Same-origin `POST /api/auth/activity` records qualifying activity. Expiry does not stop server analysis workers.
+
+In local mode, the CLI and Flask serialize password reset with upload and round mutations using a lock file under the new runtime directory. Requests waiting for the lock check their session again before writing. The password update and revocation of existing sessions commit together in SQLite.
+
+Auth metadata is separate from report retention. No Supabase Free plan, cloud archive or report configuration change is required.
 
 ## Local Privacy and Source Authorization
 
-The optional feedback survey is a plain external footer link. The browser does not load or embed Google Forms until the user opens the link, and no account, round ID, report or media is passed to it. Submitted answers are stored separately by Google Forms, not by the analysis server.
+The two optional usability forms are plain external footer links. The browser does not load or embed Google Forms until the user opens a link, and no account, round ID, report or media is passed to it. Submitted answers, including the organizer-issued code for matching responses, are stored separately by Google Forms, not by the analysis server. The app does not generate codes or retrieve answers.
 
-The 2026-12-02 workflow uses the installed computer as its server. It adds no hosted infrastructure, dependency, retention worker or automatic deletion. The public `privacy.html` draft reads the additive `/api/config.storage` state (`archive_enabled`, `analysis_storage`, `automatic_deletion: false`) without exposing server paths or secrets. The project administrator is the contact role; the draft leaves their name and email unset. The project must confirm the controller, legal basis, retention and request handling for actual use; local storage alone does not establish compliance.
+The workflow uses the installed computer as its server. It adds no hosted infrastructure, dependency, retention worker or automatic deletion. The public `privacy.html` draft reads `/api/config.storage` and auth mode without exposing server paths or secrets. Deployers must identify the controller and publish a working contact, and confirm legal basis, retention and request handling before actual use; local storage alone does not establish compliance.
 
 An additive SQLite `video_uploads` table stores a random upload ID, owner, canonical case-normalized path key, original file identity and creation time. Upload creation uses exclusive file creation and records ownership before returning success. Failed registration removes only the newly created upload. Source admission checks ownership and the original file identity before opening capture. Browser upload starts include the additive `upload_id`; older clients using `source` alone remain supported only when that canonical path belongs to the same account. Unregistered files cannot be claimed by an authenticated caller, including when unrestricted paths are configured. Existing per-round source bindings remain usable by their owners without rewriting historical records.
 
@@ -71,3 +83,8 @@ Playback boundary enforcement waits for pending seeks to settle and tolerates me
 ## Compatibility
 
 Use additive SQLite migration only, no Supabase schema change or new dependency. Store v3 report thresholds in the existing policy/report JSON. Existing endpoints remain compatible. Authorization and owner isolation apply independently to each media request.
+## Docker Local Profile
+
+The approved Compose contract uses `name: classmood-local` and a single `app` service on Docker Desktop Linux amd64, Engine >=28. A single loopback Flask endpoint and TCP relay preserve Host and Origin for the owner guard. Publish only to `127.0.0.1`; `CLASSMOOD_DOCKER_PORT` defaults to 8088 and can be set in `docker/compose.env` or the shell. Compose commands explicitly use `--env-file docker/compose.env`, not the root `.env`.
+
+Both official versioned model files, `backend/yolov8s-pose.pt` and `backend/yolov8n.pt`, are required as read-only mounts. Runtime must not download models or fall back to other weights. The project-scoped named volume `local-data` persists local accounts and reports across stop/down without `-v`. No native account or report migration, Docker camera access, or Supabase integration is included. Native operation remains unchanged; CDN and Forms traffic remains external.

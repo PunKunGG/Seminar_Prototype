@@ -20,6 +20,7 @@ RUN python -m pip install --no-cache-dir --index-url https://download.pytorch.or
     && python -m pip check \
     && python -c 'import cv2, torch, torchvision; assert torch.version.cuda is None'
 
+ENV CLASSMOOD_BROWSER_CAMERA=true
 COPY backend/*.py ./backend/
 COPY dashboard/*.html dashboard/*.css dashboard/*.js ./dashboard/
 COPY dashboard/asset/Logo.png ./dashboard/asset/

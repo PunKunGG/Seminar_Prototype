@@ -31,7 +31,10 @@ def healthcheck():
     try:
         with build_opener(ProxyHandler({})).open(request, timeout=2) as response:
             config = json.load(response)
-        return 0 if config["auth"]["mode"] == "local" and config["sources"]["webcam_enabled"] is False else 1
+        sources = config["sources"]
+        return 0 if (config["auth"]["mode"] == "local"
+                     and sources["webcam_enabled"] is False
+                     and sources["browser_camera_enabled"] is True) else 1
     except (OSError, ValueError, KeyError, TypeError):
         return 1
 
@@ -39,8 +42,8 @@ def healthcheck():
 def serve_flask():
     from app_config import CONFIG
 
-    if not CONFIG.local_auth_enabled or CONFIG.webcam_enabled:
-        raise SystemExit("Docker requires local authentication and video-only operation.")
+    if not CONFIG.local_auth_enabled or CONFIG.webcam_enabled or not CONFIG.browser_camera_enabled:
+        raise SystemExit("Docker requires local authentication and browser-only camera access.")
     check_models()
     from server import app
 

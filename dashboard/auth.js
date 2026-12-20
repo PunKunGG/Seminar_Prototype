@@ -375,7 +375,7 @@
         throw new Error("Invalid public config");
       }
 
-      if (typeof setWebcamEnabled === "function") setWebcamEnabled(config.sources?.webcam_enabled !== false);
+      if (typeof setWebcamEnabled === "function") setWebcamEnabled(config.sources?.webcam_enabled !== false, config.sources?.browser_camera_enabled === true);
 
       authEnabled = Boolean(config.auth.enabled);
       authMode = config.auth.mode || (authEnabled ? "supabase" : "disabled");

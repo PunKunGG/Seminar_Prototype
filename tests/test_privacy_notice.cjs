@@ -62,6 +62,13 @@ test('draft assigns contact responsibilities without personal details', () => {
   assert.doesNotMatch(html, /มหาวิทยาลัย/);
 });
 
+test('notice distinguishes browser webcam from recording a source clip', () => {
+  assert.match(html, /ใน Docker เว็บแคมส่งภาพผ่านเบราว์เซอร์ไปยังเซิร์ฟเวอร์ในเครื่อง/);
+  assert.match(html, /โดยไม่ขอเสียง/);
+  assert.match(html, /หากหลุดหรือรีเฟรชจะไม่เริ่มต่ออัตโนมัติ/);
+  assert.match(html, /ไม่เก็บวิดีโอเว็บแคมเต็ม/);
+});
+
 test('local auth is distinguished from legacy and invalid modes', async () => {
   const storage = { archive_enabled: false, analysis_storage: 'local', automatic_deletion: false };
   const local = await statusFor({ storage, auth: { enabled: true, mode: 'local' } });

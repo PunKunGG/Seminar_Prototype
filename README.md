@@ -435,7 +435,9 @@ docker compose --env-file docker/compose.env run --rm --no-deps app python backe
 docker compose --env-file docker/compose.env up -d
 ```
 
-เปิด [http://127.0.0.1:8088](http://127.0.0.1:8088) (หรือพอร์ตที่ตั้งไว้) ล็อกอินด้วยบัญชีที่สร้าง แล้วสร้างรอบแบบอัปโหลดคลิป หากต้องการดู log ใช้ `docker compose --env-file docker/compose.env logs -f app` (กด `Ctrl+C` เพื่อออกจากการดู log โดยไม่หยุดบริการ)
+เปิด [http://127.0.0.1:8088](http://127.0.0.1:8088) (หรือพอร์ตที่ตั้งไว้) ล็อกอินด้วยบัญชีที่สร้าง แล้วสร้างรอบแบบอัปโหลดคลิปหรือเว็บแคม หากต้องการดู log ใช้ `docker compose --env-file docker/compose.env logs -f app` (กด `Ctrl+C` เพื่อออกจากการดู log โดยไม่หยุดบริการ)
+
+ถ้าเคยติดตั้ง Docker เวอร์ชันก่อนแล้ว ให้รอรอบที่กำลังวิเคราะห์จบและรัน `docker compose --env-file docker/compose.env up -d --build` จากโครงการเดิมเพื่ออัปเดต image โดยใช้บัญชีและ volume เดิม ไม่ต้องสร้างบัญชีใหม่หรือใช้ `down -v`
 
 เมื่อต้องการเปลี่ยนรหัสผ่าน ให้รอรอบที่กำลังทำอยู่ให้จบก่อน แล้วใช้คำสั่ง:
 
@@ -445,4 +447,6 @@ docker compose --env-file docker/compose.env run --rm --no-deps app python backe
 docker compose --env-file docker/compose.env up -d
 ```
 
-หยุดระบบด้วย `docker compose --env-file docker/compose.env stop` แล้วเปิดใหม่ด้วย `up -d` โดยไม่ต้องสร้างบัญชีซ้ำ บัญชี รายงาน และคลิปอยู่ใน named volume `local-data` ของโปรเจกต์ เก็บไว้แม้ใช้ `down` ตราบใดที่ไม่ใส่ `-v` ไม่มีการย้ายข้อมูลจากการติดตั้ง Python และไม่รองรับเว็บแคมใน Docker โหมดนี้ไม่ใช้ Supabase แต่หน้าเว็บยังมี CDN และลิงก์ Google Forms
+หยุดระบบด้วย `docker compose --env-file docker/compose.env stop` แล้วเปิดใหม่ด้วย `up -d` โดยไม่ต้องสร้างบัญชีซ้ำ บัญชี รายงาน และคลิปอยู่ใน named volume `local-data` ของโปรเจกต์ เก็บไว้แม้ใช้ `down` ตราบใดที่ไม่ใส่ `-v` ไม่มีการย้ายข้อมูลจากการติดตั้ง Python โหมดนี้ไม่ใช้ Supabase แต่หน้าเว็บยังมี CDN และลิงก์ Google Forms
+
+Docker ใช้เว็บแคมผ่านเบราว์เซอร์เท่านั้น เปิดผ่าน `http://127.0.0.1:8088` หรือ `http://localhost:8088` (ปรับพอร์ตตามที่ตั้งไว้) อนุญาตกล้องเมื่อเบราว์เซอร์ร้องขอ ระบบไม่ขอเสียง เปิดแท็บค้างไว้ระหว่างวิเคราะห์ หากตัดการเชื่อมต่อหรือรีเฟรช ระบบไม่เริ่มต่ออัตโนมัติ ให้หยุดและบันทึกผลบางส่วน รายงานเว็บแคมไม่เก็บวิดีโอเต็มเป็นหลักฐาน การอัปโหลดไฟล์และเว็บแคม Python แบบ native ไม่เปลี่ยนแปลง

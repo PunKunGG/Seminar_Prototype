@@ -193,6 +193,22 @@ class LocalAuthAcceptance(unittest.TestCase):
 
 
 class LocalAuthConfigTests(unittest.TestCase):
+    def test_browser_camera_is_opt_in_and_requires_local_auth(self):
+        import app_config
+
+        with tempfile.TemporaryDirectory() as base:
+            default = app_config.load_config(base, {'CLASSMOOD_AUTH_MODE': 'local'})
+            docker = app_config.load_config(base, {
+                'CLASSMOOD_AUTH_MODE': 'local', 'CLASSMOOD_VIDEO_ONLY': 'true',
+                'CLASSMOOD_BROWSER_CAMERA': 'true',
+            })
+            disabled = app_config.load_config(base, {'CLASSMOOD_BROWSER_CAMERA': 'true'})
+        self.assertTrue(default.webcam_enabled)
+        self.assertFalse(default.browser_camera_enabled)
+        self.assertFalse(docker.webcam_enabled)
+        self.assertTrue(docker.browser_camera_enabled)
+        self.assertFalse(disabled.browser_camera_enabled)
+
     def test_shell_selected_profile_does_not_read_dotenv(self):
         import app_config
 

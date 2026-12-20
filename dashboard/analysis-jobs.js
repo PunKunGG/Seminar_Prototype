@@ -54,9 +54,11 @@ function analysisJobStatusText(job) {
   if (job.stopping) return "กำลังหยุดและบันทึก...";
   if (job.status === "stop_pending") return "ยังยืนยันการหยุดและบันทึกไม่ได้ กรุณาลองอีกครั้ง";
   if (job.status === "completed") return "วิเคราะห์เสร็จแล้ว";
-  if (job.status === "stopped") return "หยุดก่อนจบคลิป เก็บผลเท่าที่ตรวจได้";
+  if (job.status === "stopped") return job.sourceType === "webcam" ? "กล้องหยุดแล้ว เก็บผลเท่าที่ตรวจได้" : "หยุดก่อนจบคลิป เก็บผลเท่าที่ตรวจได้";
   if (job.status === "interrupted") return "ไม่พบงานที่กำลังทำบนเซิร์ฟเวอร์ ดูผลที่บันทึกไว้ได้";
   if (job.status === "error") return "การวิเคราะห์มีปัญหา กรุณาหยุดและบันทึกเพื่อปิดแหล่งภาพ";
+  if (job.state?.capture_transport === "browser" && typeof browserCameraOwnsJob === "function" && !browserCameraOwnsJob(job)) return "กล้องไม่ได้เชื่อมต่อ กรุณาหยุดและบันทึก";
+  if (job.state?.waiting_for_frame) return "กำลังรอภาพใหม่จากกล้อง";
   const progress = job.state.progress_percent;
   return Number.isFinite(progress) ? `กำลังวิเคราะห์ ${formatDecimal(progress)}%`
     : job.sourceType === "webcam" ? "เว็บแคมกำลังเปิดอยู่" : "กำลังวิเคราะห์วิดีโอ";
@@ -74,6 +76,7 @@ function findJobAction(reference) {
 
 function analysisSourceName(job) {
   if (job.sourceType === "webcam") {
+    if (job.state?.capture_transport === "browser") return "กล้องเบราว์เซอร์";
     const index = job.state?.source;
     return index == null ? job.sourceLabel || "เว็บแคม" : `Webcam ${index}`;
   }
@@ -85,7 +88,7 @@ function renderCurrentSourceControls() {
   const job = analysisJobs.get(_srcKey(currentLab, currentCamera));
   const pending = sourceOperation?.sessionId === currentLab && sourceOperation.camId === currentCamera;
   const locked = Boolean(job || pending);
-  for (const id of ["recordingStartInput", "videoFileInput", "uploadVideoBtn", "webcamSelect", "startWebcamBtn"]) {
+  for (const id of ["recordingStartInput", "videoFileInput", "uploadVideoBtn", "webcamSelect", "browserCameraSelect", "browserCameraDevicesBtn", "startWebcamBtn"]) {
     const element = document.getElementById(id);
     if (element) element.disabled = locked;
   }
@@ -256,9 +259,13 @@ async function refreshAnalysisJobs() {
           continue;
         }
         job.state = state;
-        if (state.error) { job.status = "error"; activeSources.add(job.key); }
+        if (state.error) {
+          if (state.capture_transport === "browser" && typeof browserCameraOwnsJob === "function" && browserCameraOwnsJob(job)) stopBrowserCamera();
+          job.status = "error"; activeSources.add(job.key);
+        }
         else if (state.ended) {
-          job.status = "completed";
+          if (state.capture_transport === "browser" && typeof browserCameraOwnsJob === "function" && browserCameraOwnsJob(job)) stopBrowserCamera();
+          job.status = state.terminal_status === "cancelled" ? "stopped" : "completed";
           activeSources.delete(job.key);
           if (analysisStopRequest?.key === job.key && !analysisStopRequest.busy) document.getElementById("analysisStopDialog")?.close("finished");
           if (!job.notified) {
@@ -268,7 +275,7 @@ async function refreshAnalysisJobs() {
               suspendAnalysisView();
               await exportReport(job.sessionId, job.name);
               if (epoch !== analysisJobsEpoch) return;
-            } else showToast(`วิเคราะห์ ${job.name} เสร็จแล้ว`, "success");
+            } else showToast(job.status === "stopped" ? `รอบ ${job.name} หยุดและบันทึกผลแล้ว` : `วิเคราะห์ ${job.name} เสร็จแล้ว`, "success");
             loadSessionHistory();
           }
         }
@@ -293,6 +300,7 @@ function startAnalysisJobPolling() {
 }
 
 function clearAnalysisJobs() {
+  if (typeof stopBrowserCamera === "function") stopBrowserCamera();
   analysisJobsEpoch += 1;
   if (analysisJobsTimer) clearInterval(analysisJobsTimer);
   analysisJobsTimer = null;
@@ -323,6 +331,7 @@ function clearAnalysisJobs() {
 }
 
 async function stopAnalysisJob(job) {
+  if (typeof stopBrowserCamera === "function" && browserCameraOwnsJob(job)) stopBrowserCamera();
   const epoch = analysisJobsEpoch;
   job.status = "stop_pending";
   job.stopping = true;

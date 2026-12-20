@@ -7,6 +7,8 @@ let currentRecordingStart = "";
 let currentAnalysisInterval = 30;
 let selectedSourceMode = "video";
 let webcamEnabled = true;
+let browserCameraEnabled = false;
+let nativeWebcamEnabled = true;
 let useBehaviorMode = true; // ✅ เปิดโหมดวิเคราะห์พฤติกรรมเป็นค่าเริ่มต้น
 let liveFeedInterval = null;
 let lastAlertId = 0; // ID สุดท้ายที่ได้รับเพื่อหลีกเอา alert ซ้ำ
@@ -895,8 +897,17 @@ function renderSourceMode(mode) {
   }
 }
 
-function setWebcamEnabled(enabled) {
-  webcamEnabled = enabled !== false;
+function setWebcamEnabled(enabled, browserEnabled = false) {
+  nativeWebcamEnabled = enabled !== false;
+  browserCameraEnabled = browserEnabled === true;
+  webcamEnabled = nativeWebcamEnabled || browserCameraEnabled;
+  document.getElementById("webcamSelect")?.classList.toggle("hidden", !nativeWebcamEnabled);
+  document.getElementById("browserCameraSelect")?.classList.toggle("hidden", !browserCameraEnabled);
+  document.getElementById("browserCameraDevicesBtn")?.classList.toggle("hidden", !browserCameraEnabled);
+  const select = document.getElementById("browserCameraSelect");
+  if (select?.querySelector && nativeWebcamEnabled && !select.querySelector('option[value="native"]')) {
+    const option = document.createElement("option"); option.value = "native"; option.textContent = "กล้องบนเซิร์ฟเวอร์"; select.prepend(option); select.value = "native";
+  }
   const button = document.getElementById("sourceModeWebcamBtn");
   if (button) button.hidden = !webcamEnabled;
   setTextIfPresent("feedSourceHint", webcamEnabled
@@ -1302,7 +1313,14 @@ async function exportReport(sessionId = currentLab, sessionName = currentSession
     const periods = reportPeriodData(latestExportData);
     const tracking = reportTrackingData(latestExportData);
     const session = tracking?.session || {};
-    document.getElementById("reportPartialNotice")?.classList.toggle("hidden", session.status !== "cancelled");
+    const partialNotice = session.source_type === "webcam"
+      ? "รอบเว็บแคมหยุดก่อนจบ แสดงผลเท่าที่ตรวจได้"
+      : "รอบนี้หยุดก่อนวิเคราะห์ครบคลิป แสดงผลเท่าที่ตรวจได้";
+    const partialNoticeElement = document.getElementById("reportPartialNotice");
+    if (partialNoticeElement) {
+      partialNoticeElement.classList.toggle("hidden", session.status !== "cancelled");
+      partialNoticeElement.textContent = partialNotice;
+    }
     const reportBehavior = getReportBehavior(s);
 
     const set = (id, text) => {
@@ -1369,7 +1387,7 @@ async function exportReport(sessionId = currentLab, sessionName = currentSession
     renderAnalysisMethodology(methodology);
     document.getElementById("reportContent").classList.remove("hidden");
     document.getElementById("reportDownloadActions").classList.remove("hidden");
-    set("reportPageStatus", session.status === "cancelled" ? "รอบนี้หยุดก่อนวิเคราะห์ครบคลิป แสดงผลเท่าที่ตรวจได้"
+    set("reportPageStatus", session.status === "cancelled" ? partialNotice
       : s.total_records ? "" : "รอบนี้ยังไม่มีข้อมูลการวิเคราะห์ที่บันทึกไว้");
     acknowledgeAnalysisReport(sessionId, session.status);
   } catch (e) {
@@ -1875,6 +1893,10 @@ function connectWebcam() {
   if (!webcamEnabled) return;
   if (sessionCompleted) {
     showToast("รอบนี้จบแล้ว กรุณาสร้างรอบใหม่", "warning");
+    return;
+  }
+  if (browserCameraEnabled && (!nativeWebcamEnabled || document.getElementById("browserCameraSelect")?.value !== "native")) {
+    startBrowserCamera();
     return;
   }
   const idx = parseInt(document.getElementById("webcamSelect")?.value ?? "0");

@@ -1,0 +1,8 @@
+# Use only with an isolated smoke-test project and disposable account.
+# A short synthetic file can exercise the long-video sampling path.
+services:
+  app:
+    environment:
+      CLASSMOOD_LONG_VIDEO_THRESHOLD_SECONDS: "60"
+      CLASSMOOD_LONG_VIDEO_SAMPLE_WINDOW_SECONDS: "1"
+      CLASSMOOD_LONG_VIDEO_SAMPLE_FPS: "1"

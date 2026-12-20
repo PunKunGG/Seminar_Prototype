@@ -14,6 +14,7 @@ connection defaults to the container relay at 127.0.0.1:8080; use
 """
 
 import argparse
+import http.client
 import os
 import sys
 import tempfile
@@ -38,6 +39,7 @@ def require(condition, message):
 
 class Client:
     def __init__(self, connect_port, host_port):
+        self.connect_port = connect_port
         self.base = f"http://127.0.0.1:{connect_port}"
         self.host = f"127.0.0.1:{host_port}"
         self.session = requests.Session()
@@ -76,6 +78,9 @@ def check_config(client):
             "public config exposes Supabase configuration")
     require(storage.get("archive_enabled") is False and storage.get("analysis_storage") == "local",
             "storage is not local-only")
+    require(config.get("sources", {}).get("webcam_enabled") is False and
+            config.get("sources", {}).get("browser_camera_enabled") is True,
+            "browser camera capability or native-camera denial is incorrect")
     print("PASS local config")
 
 
@@ -108,9 +113,10 @@ def check_report(client, session_id):
     print("PASS completed history, report and video range")
 
 
-def create(client, timeout):
-    require(history(client) == [], "temporary account history must be empty")
-    print("PASS empty history")
+def create(client, timeout, long_video=False):
+    if not long_video:
+        require(history(client) == [], "temporary account history must be empty")
+        print("PASS empty history")
     client.request("GET", "/api/config", expected=403, headers={"Host": "example.invalid"})
     client.request("GET", "/api/config", expected=403, headers={"Origin": "http://example.invalid"})
     session_id = "smoke-" + uuid.uuid4().hex
@@ -120,12 +126,15 @@ def create(client, timeout):
 
     with tempfile.TemporaryDirectory(prefix="classmood-smoke-") as directory:
         path = Path(directory) / "synthetic.mp4"
-        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (64, 64))
+        # For the long-file check set the isolated service's threshold to 60
+        # seconds, sample window to 1 second and sample FPS to 1.
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"),
+                                 1.0 if long_video else 10.0, (64, 64))
         require(writer.isOpened(), "OpenCV could not create synthetic MP4")
         try:
-            for frame_number in range(10):
+            for frame_number in range(61 if long_video else 10):
                 frame = np.zeros((64, 64, 3), dtype=np.uint8)
-                frame[:, :, 1] = frame_number * 20
+                frame[:, :, 1] = (frame_number * 20) % 256
                 writer.write(frame)
         finally:
             writer.release()
@@ -144,6 +153,8 @@ def create(client, timeout):
     while time.monotonic() < deadline:
         status = client.json("GET", f"/api/sources/{session_id}/0/status")
         require(not status.get("error"), "video processing reported an error")
+        if long_video:
+            require(status.get("processing_mode") == "sampled", "long video must take the sampled path")
         if status.get("ended") is True:
             break
         time.sleep(1)
@@ -151,6 +162,93 @@ def create(client, timeout):
         raise SmokeFailure("timed out waiting for round completion")
     check_report(client, session_id)
     print(f"PASS create; verify after recreation with --session-id {session_id}")
+
+
+def check_camera_report(client, session_id, disconnected=False):
+    item = next((entry for entry in history(client) if entry.get("id") == session_id), {})
+    statuses = {"cancelled"} if disconnected else {"completed", "cancelled"}
+    require(item.get("status") in statuses, "camera round was not saved with terminal status")
+    require(item.get("source_type") == "webcam", "camera was persisted as a video")
+    report = client.json("GET", f"/api/export/{session_id}")
+    require(report.get("lab_id") == session_id and isinstance(report.get("summary"), dict), "invalid camera report")
+    require(report.get("video_evidence") == {"available": False, "reason": "webcam"},
+            "camera must not expose a source video")
+    print(f"PASS camera history and report: {session_id}")
+
+
+def pending_jpeg(client, base, capture_id, sequence):
+    connection = http.client.HTTPConnection("127.0.0.1", client.connect_port, timeout=5)
+    connection.putrequest("POST", base + "/frames", skip_host=True)
+    connection.putheader("Host", client.host)
+    connection.putheader("Origin", f"http://{client.host}")
+    connection.putheader("Cookie", "; ".join(f"{key}={value}" for key, value in client.session.cookies.items()))
+    connection.putheader("Content-Type", "image/jpeg")
+    connection.putheader("Content-Length", "100")
+    connection.putheader("X-ClassMood-Capture", capture_id)
+    connection.putheader("X-ClassMood-Frame-Sequence", str(sequence))
+    connection.endheaders(b"\xff\xd8")
+    return connection
+
+
+def expect_incomplete_frame_closed(connection):
+    try:
+        response = connection.getresponse()
+        require(response.status in {400, 408, 409}, "incomplete JPEG did not terminate")
+    except http.client.RemoteDisconnected:
+        pass
+    finally:
+        connection.close()
+
+
+def camera(client, timeout):
+    for disconnected in (False, True):
+        session_id = "camera-" + uuid.uuid4().hex
+        base = f"/api/sources/{session_id}/0"
+        result = client.json("POST", base, json={
+            "capture_transport": "browser", "session_name": "Synthetic browser camera",
+            "analysis_interval_seconds": 30,
+        })
+        require(result.get("ok") and result.get("source_type") == "webcam" and
+                result.get("capture_transport") == "browser" and isinstance(result.get("capture_id"), str),
+                "invalid camera start response")
+        capture_id = result["capture_id"]
+        status = client.json("GET", base + "/status")
+        require(status.get("capture_transport") == "browser" and "capture_id" not in status,
+                "invalid source status or producer secret leaked")
+        headers = {"Content-Type": "image/jpeg", "X-ClassMood-Capture": capture_id}
+        for seq in range(1, 13):
+            frame = np.full((240, 320, 3), 5 * seq, dtype=np.uint8)
+            ok, jpg = cv2.imencode(".jpg", frame)
+            require(ok, "unable to encode synthetic camera frame")
+            client.request("POST", base + "/frames", expected=202, data=jpg.tobytes(),
+                           headers={**headers, "X-ClassMood-Frame-Sequence": str(seq)})
+            time.sleep(0.4)
+        if not disconnected:
+            expect_incomplete_frame_closed(pending_jpeg(client, base, capture_id, 13))
+            client.request("POST", base + "/frames", expected=202, data=jpg.tobytes(),
+                           headers={**headers, "X-ClassMood-Frame-Sequence": "14"})
+            print("PASS incomplete JPEG deadline and ingress recovery")
+            time.sleep(0.25)
+            pending = pending_jpeg(client, base, capture_id, 15)
+            try:
+                time.sleep(0.25)
+                client.json("DELETE", base)
+                expect_incomplete_frame_closed(pending)
+            finally:
+                pending.close()
+            print("PASS stop closes a pending JPEG reader")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            item = next((entry for entry in history(client) if entry.get("id") == session_id), {})
+            if item.get("status") in {"completed", "cancelled"}:
+                break
+            time.sleep(0.5)
+        else:
+            raise SmokeFailure("camera did not save terminal status")
+        check_camera_report(client, session_id, disconnected)
+        sources = client.json("GET", "/api/sources")
+        require(not sources.get(f"{session_id}/0", {}).get("active"), "camera still active after stop")
+        print("PASS disconnect timeout" if disconnected else "PASS explicit camera stop")
 
 
 def port(value):
@@ -165,7 +263,7 @@ def port(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("phase", choices=("create", "verify"))
+    parser.add_argument("phase", choices=("create", "long", "verify", "camera", "verify-camera"))
     parser.add_argument("--session-id", help="round ID printed by create, required for verify")
     parser.add_argument("--connect-port", type=port, default=8080, help="container loopback port (default: 8080 relay)")
     parser.add_argument("--host-port", type=port, default=os.environ.get("CLASSMOOD_PORT", "8080"),
@@ -176,6 +274,10 @@ def main():
                                     or len(args.session_id) != 38
                                     or any(c not in "0123456789abcdef" for c in args.session_id[6:])):
         parser.error("verify requires the smoke session ID printed by create")
+    if args.phase == "verify-camera" and (not args.session_id or not args.session_id.startswith("camera-")
+                                           or len(args.session_id) != 39
+                                           or any(c not in "0123456789abcdef" for c in args.session_id[7:])):
+        parser.error("verify-camera requires a camera session ID printed by camera")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     client = Client(args.connect_port, args.host_port)
@@ -183,6 +285,12 @@ def main():
     login(client)
     if args.phase == "create":
         create(client, args.timeout)
+    elif args.phase == "long":
+        create(client, args.timeout, long_video=True)
+    elif args.phase == "camera":
+        camera(client, args.timeout)
+    elif args.phase == "verify-camera":
+        check_camera_report(client, args.session_id)
     else:
         check_report(client, args.session_id)
         print("PASS verify after recreation")

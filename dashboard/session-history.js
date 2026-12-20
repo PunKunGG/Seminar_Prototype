@@ -232,7 +232,7 @@ function renderSessionHistory() {
     const attention = historyNumber(item.avg_attention_rate);
     row.innerHTML = `
       <td class="max-w-xs"><a class="font-semibold text-blue-700 hover:underline break-words" href="#report/${encodeURIComponent(item.id)}">${escapeHtml(item.name || item.id)}</a>
-        ${item.status === "cancelled" ? '<span class="ml-2 text-xs text-amber-800">หยุดก่อนจบคลิป</span>' : ""}
+        ${item.status === "cancelled" ? `<span class="ml-2 text-xs text-amber-800">${item.source_type === "webcam" ? "เว็บแคมหยุดก่อนจบ" : "หยุดก่อนจบคลิป"}</span>` : ""}
         ${item.deletion_pending ? '<span class="ml-2 text-xs text-red-700">ลบข้อมูลยังไม่ครบ</span>' : ""}
         <p class="mt-1 text-xs text-gray-500 break-words">${escapeHtml(item.course_name || "ไม่ระบุวิชา")} | ${escapeHtml(item.room_name || "ไม่ระบุห้อง")}</p></td>
       <td class="whitespace-nowrap">${date ? date.toLocaleDateString("th-TH") : "-"}</td>

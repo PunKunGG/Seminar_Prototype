@@ -46,6 +46,8 @@ Fresh installations can explicitly select local authentication: one account with
 Provide a recording guide and ground-truth table template. Real clips will be supplied later by the project owner. Synthetic tests do not substitute for real validation footage. Never commit runtime clips or infer ground truth from the AI's own predictions.
 ## Docker Local Deployment
 
-The approved Docker profile targets Docker Desktop Linux amd64 with Engine >=28. It provides one local `app` service, bound to host loopback only, with local authentication and a project-scoped `local-data` volume. The default host port is 8088 and is configurable via `CLASSMOOD_DOCKER_PORT` in `docker/compose.env` or the shell. Camera use is outside Docker scope; native operation remains unchanged.
+The approved Docker profile targets Docker Desktop Linux amd64 with Engine >=28. It provides one local `app` service, bound to host loopback only, with local authentication and a project-scoped `local-data` volume. The default host port is 8088 and is configurable via `CLASSMOOD_DOCKER_PORT` in `docker/compose.env` or the shell. Docker supports browser webcam capture with permission, not native server camera access. Uploaded files and native Python webcam operation remain unchanged.
+
+Browser capture requires the local loopback page and an open tab. Disconnect or refresh does not resume capture; stop and save partial results. Webcam reports retain the webcam source type and do not retain full webcam video as evidence.
 
 Docker does not migrate native accounts or reports and does not use Supabase. External CDN resources and optional Google Forms remain external; the profile is not fully offline.

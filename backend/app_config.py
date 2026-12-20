@@ -165,6 +165,7 @@ class AppConfig:
     cache_ttl: float
     max_webcam_index: int
     webcam_enabled: bool
+    browser_camera_enabled: bool
     max_video_upload_mb: int
     annotated_stream_fps: int
     context_detection_enabled: bool
@@ -321,6 +322,9 @@ def load_config(base_dir=None, environ=None):
         ),
         cache_ttl=4.0,
         webcam_enabled=not env_flag("CLASSMOOD_VIDEO_ONLY", False, environment),
+        browser_camera_enabled=local_auth and env_flag(
+            "CLASSMOOD_BROWSER_CAMERA", False, environment,
+        ),
         max_webcam_index=env_int(
             "CLASSMOOD_MAX_WEBCAM_INDEX",
             9,

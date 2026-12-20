@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -55,6 +56,7 @@ from video_sampling import (
 )
 from video_source_policy import VideoSourcePolicy
 from video_evidence import bind_video_source, open_bound_video
+from browser_camera import InvalidFrame, MAX_FRAME_BYTES, decode_frame
 
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -246,7 +248,8 @@ def public_config():
             **({"supabase_url": CONFIG.supabase_url, "publishable_key": CONFIG.supabase_publishable_key}
                if not CONFIG.local_auth_enabled else {}),
         },
-        "sources": {"webcam_enabled": CONFIG.webcam_enabled},
+        "sources": {"webcam_enabled": CONFIG.webcam_enabled,
+                    "browser_camera_enabled": CONFIG.browser_camera_enabled},
         "storage": {
             "archive_enabled": CONFIG.archive_enabled,
             "analysis_storage": "local_and_cloud" if CONFIG.archive_enabled else "local",
@@ -526,6 +529,9 @@ video_sources: dict = {}
 frame_buffers: dict = {}
 # source_states: { (lab_id, cam_id): status for frontend polling }
 source_states: dict = {}
+BROWSER_CAMERA_TIMEOUT = 10.0
+BROWSER_CAMERA_FPS = 5
+browser_frame_ingress = threading.Lock()
 
 
 def _source_type(source):
@@ -695,6 +701,7 @@ def _new_session_tracker(metadata):
             1.0,
             3.0 / CONFIG.annotated_stream_fps,
         ),
+        require_contiguous_transitions=metadata.get("capture_transport") == "browser",
         position_matching=CONFIG.track_position_enabled,
         position_memory_seconds=CONFIG.track_position_memory_seconds,
         max_position_distance=CONFIG.track_position_max_distance,
@@ -978,7 +985,7 @@ def _finalize_tracking(lab_id, cam_id, timestamp=None, status="completed"):
     key = (lab_id, cam_id)
     tracker = _get_session_tracker(lab_id, cam_id)
     if tracker is None:
-        return
+        return False
     try:
         source_state = source_states.get(key, {})
         if source_state.get("processing_mode") != "sampled":
@@ -986,7 +993,7 @@ def _finalize_tracking(lab_id, cam_id, timestamp=None, status="completed"):
             if analysis and analysis.get("summary") is not None:
                 source = video_sources.get(key)
                 observed = (
-                    timestamp if isinstance(source, str)
+                    timestamp if isinstance(source, str) or source_state.get("capture_transport") == "browser"
                     else max(0, time.monotonic() - source_state.get(
                         "started_monotonic", time.monotonic(),
                     ))
@@ -1008,6 +1015,8 @@ def _finalize_tracking(lab_id, cam_id, timestamp=None, status="completed"):
             source_state.get("duration_seconds") or timestamp
             if status == "completed" else timestamp
         )
+        if source_state.get("capture_transport") == "browser" and not save_stats():
+            raise OSError("Unable to save camera statistics")
         session_database.finish_session(
             lab_id,
             duration_seconds=video_duration if isinstance(source, str) else None,
@@ -1015,8 +1024,10 @@ def _finalize_tracking(lab_id, cam_id, timestamp=None, status="completed"):
         )
         if status == "completed":
             _schedule_archive(lab_id)
+        return True
     except Exception as error:
         print(f"Tracking finalization failed for {lab_id}/{cam_id}: {error}")
+        return False
     finally:
         with state_lock:
             tracking_last_persisted.pop(key, None)
@@ -1096,13 +1107,16 @@ def _apply_tracking(
     return analysis
 
 
-def _maybe_record_realtime_stats(lab_id, cam_id, analysis):
+def _maybe_record_realtime_stats(lab_id, cam_id, analysis, observation_time=None):
     key = (lab_id, cam_id)
     with state_lock:
         source_state = source_states.get(key, {})
         if source_state.get("processing_mode") == "sampled":
             return
         now = time.monotonic()
+        started_monotonic = source_state.get("started_monotonic", now)
+        if observation_time is not None:
+            now = started_monotonic + observation_time
         interval = source_state.get(
             "analysis_interval_seconds", CONFIG.realtime_stats_interval,
         )
@@ -1110,14 +1124,13 @@ def _maybe_record_realtime_stats(lab_id, cam_id, analysis):
             return
         stats_last_recorded[key] = now
         is_video = source_state.get("source_type") == "video"
-        started_monotonic = source_state.get("started_monotonic", now)
     position = _source_observation_time(lab_id, cam_id) if is_video else None
     record_stats(
         lab_id,
         analysis,
         video_position_seconds=position,
         observation_seconds=(
-            position if is_video else max(0, now - started_monotonic)
+            position if is_video else (observation_time if observation_time is not None else max(0, now - started_monotonic))
         ),
     )
 
@@ -1344,6 +1357,7 @@ def _realtime_analysis_loop(key):
         return
 
     interval = 1.0 / max(1, CONFIG.annotated_stream_fps)
+    browser_camera = buf.get("browser_camera") is not None
     last_token = -1
     while _capture_is_current(key, buf):
         started = time.monotonic()
@@ -1357,25 +1371,20 @@ def _realtime_analysis_loop(key):
             continue
 
         try:
+            has_frame_time = browser_camera or isinstance(video_sources.get(key), str)
+            frame_time = position_seconds if has_frame_time else None
+            analyzed_frame = _analyze_frame_with_context(buf, frame, frame_time)
+            if browser_camera and not _capture_is_current(key, buf):
+                return
             analysis = _apply_tracking(
                 lab_id,
                 cam_id,
-                _analyze_frame_with_context(
-                    buf,
-                    frame,
-                    (
-                        position_seconds
-                        if isinstance(video_sources.get(key), str)
-                        else None
-                    ),
-                ),
-                (
-                    position_seconds
-                    if isinstance(video_sources.get(key), str)
-                    else None
-                ),
+                analyzed_frame,
+                frame_time,
                 frame,
             )
+            if browser_camera:
+                buf["last_analyzed_position"] = position_seconds
             count_frame = _draw_count_frame(
                 frame,
                 analysis.get("behaviors", []),
@@ -1387,7 +1396,10 @@ def _realtime_analysis_loop(key):
                 buf["count_frame"] = count_frame
                 buf["analysis_token"] = frame_token
             _set_cached(lab_id, cam_id, analysis)
-            _maybe_record_realtime_stats(lab_id, cam_id, analysis)
+            if browser_camera:
+                _maybe_record_realtime_stats(lab_id, cam_id, analysis, position_seconds)
+            else:
+                _maybe_record_realtime_stats(lab_id, cam_id, analysis)
             last_token = frame_token
         except Exception as error:
             print(f"⚠️ realtime analysis failed {key}: {error}")
@@ -1397,7 +1409,7 @@ def _realtime_analysis_loop(key):
             time.sleep(remaining)
 
 
-def _start_capture(lab_id, cam_id, source, metadata=None):
+def _start_capture(lab_id, cam_id, source, metadata=None, *, browser_camera=None):
     """เริ่ม background thread สำหรับ (lab_id, cam_id)"""
     key = (lab_id, cam_id)
     _stop_capture(lab_id, cam_id)  # หยุด thread เก่าก่อน
@@ -1418,6 +1430,8 @@ def _start_capture(lab_id, cam_id, source, metadata=None):
         "analysis_thread": None,
         "ended": False,
     }
+    if browser_camera is not None:
+        buf.update(browser_camera=browser_camera, last_analyzed_position=0.0)
     frame_buffers[key] = buf
     with state_lock:
         session_trackers[key] = _new_session_tracker(metadata)
@@ -1448,15 +1462,20 @@ def _start_capture(lab_id, cam_id, source, metadata=None):
         )
         buf["analysis_thread"] = analysis_thread
         analysis_thread.start()
-    t = threading.Thread(target=_capture_loop, args=(key, metadata), daemon=True)
-    buf["thread"] = t
-    t.start()
+    if browser_camera is None:
+        t = threading.Thread(target=_capture_loop, args=(key, metadata), daemon=True)
+        buf["thread"] = t
+        t.start()
+    else:
+        threading.Thread(target=_browser_camera_watchdog, args=(key, buf), daemon=True).start()
     return state
 
 
 def _stop_capture(lab_id, cam_id):
     """หยุด background thread ของ (lab_id, cam_id)"""
     key = (lab_id, cam_id)
+    if frame_buffers.get(key, {}).get("browser_camera") is not None:
+        return _stop_browser_camera(key, frame_buffers[key], "stopped")
     if key in frame_buffers:
         frame_buffers[key]["running"] = False
         t = frame_buffers[key].get("thread")
@@ -1492,6 +1511,72 @@ def _stop_capture(lab_id, cam_id):
         stats_last_recorded.pop(key, None)
         evidence_saved_keys.pop(key, None)
         evidence_event_counts.pop(key, None)
+    return True
+
+
+def _stop_browser_camera(key, buf, reason):
+    """Caller holds source_start_lock; keep failed cleanup retryable."""
+    if frame_buffers.get(key) is not buf:
+        return True
+    with buf["lock"]:
+        buf["running"] = False
+        reason = buf.setdefault("stop_reason", reason)
+    ingress_socket = buf["browser_camera"].get("ingress_socket")
+    if ingress_socket is not None:
+        try:
+            ingress_socket.shutdown(socket.SHUT_RD)
+        except OSError:
+            pass
+    _set_source_state(key, active=False, ended=False, stop_reason=reason)
+    worker = buf.get("analysis_thread")
+    if worker and worker.is_alive():
+        worker.join(timeout=10.0)
+        if worker.is_alive():
+            _set_source_state(key, error="Camera analysis is still stopping; retry saving")
+            return False
+    status = "completed" if reason == "stopped" else "cancelled"
+    if not _finalize_tracking(*key, buf["last_analyzed_position"], status=status):
+        _set_source_state(key, error="Unable to save camera round; retry saving")
+        return False
+    with state_lock:
+        frame_buffers.pop(key, None)
+        video_sources.pop(key, None)
+        analysis_cache.pop(key, None)
+        session_trackers.pop(key, None)
+        tracking_last_persisted.pop(key, None)
+        stats_last_recorded.pop(key, None)
+        evidence_saved_keys.pop(key, None)
+        evidence_event_counts.pop(key, None)
+        _set_source_state(key, active=False, ended=True, error=None, ended_at=_now_str(),
+                          terminal_status=status, stop_reason=reason)
+    return True
+
+
+def _browser_camera_watchdog(key, buf):
+    while frame_buffers.get(key) is buf:
+        time.sleep(0.25)
+        camera = buf["browser_camera"]
+        with source_start_lock:
+            if frame_buffers.get(key) is not buf:
+                return
+            if not buf["running"]:
+                worker = buf.get("analysis_thread")
+                if worker and worker.is_alive():
+                    continue
+                # Retry once after inference finishes; leave storage errors for
+                # the explicit stop-and-save action.
+                if source_states.get(key, {}).get("error") == "Camera analysis is still stopping; retry saving":
+                    _stop_browser_camera(key, buf, buf.get("stop_reason", "disconnected"))
+                return
+            expired = time.monotonic() - camera["last_received"] >= BROWSER_CAMERA_TIMEOUT
+            try:
+                login_state, _ = session_database.login_session_status(*camera["login"], _auth_clock())
+            except Exception:
+                # Do not keep a camera running if its login cannot be checked.
+                login_state = "unavailable"
+            if expired or login_state != "active":
+                if _stop_browser_camera(key, buf, "disconnected" if expired else "login_ended"):
+                    return
 
 
 def _get_buffer_frame(lab_id, cam_id, field="frame"):
@@ -1567,7 +1652,7 @@ def _get_or_analyze(lab_id, cam_id, frame=None):
 
     with state_lock:
         source_state = source_states.get((lab_id, cam_id), {})
-    if source_state.get("processing_mode") == "sampled":
+    if source_state.get("processing_mode") == "sampled" or source_state.get("capture_transport") == "browser":
         return _empty_analysis(), False, None
 
     active_buffer = frame_buffers.get((lab_id, cam_id))
@@ -2483,8 +2568,19 @@ def get_sources():
     with state_lock:
         sources = {
             f"{lid}/{cid}": dict(source_states.get((lid, cid), {"source": src}))
-            for (lid, cid), src in video_sources.items()
+            for (lid, cid), src in list(video_sources.items())
         }
+        sources.update({
+            f"{lid}/{cid}": dict(state)
+            for (lid, cid), state in source_states.items()
+            if state.get("capture_transport") == "browser" and state.get("ended")
+        })
+        for (lid, cid), buf in list(frame_buffers.items()):
+            if buf.get("browser_camera") is not None and f"{lid}/{cid}" in sources:
+                sources[f"{lid}/{cid}"]["waiting_for_frame"] = (
+                    buf["frame_token"] == 0 or
+                    time.monotonic() - buf["browser_camera"]["last_received"] > 2.0
+                )
     result = {
         key: value for key, value in sources.items()
         if _owns_local_session(key.rsplit("/", 1)[0])
@@ -2543,8 +2639,11 @@ def _set_source_for_owner(lab_id, cam_id):
         return jsonify({"error": "Analysis session not found"}), 404
 
     body = request.get_json(force=True, silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Invalid source settings"}), 400
+    browser_camera = body.get("capture_transport") == "browser"
     source = body.get("source")
-    if source is None:
+    if source is None and not browser_camera:
         return jsonify({"error": "Missing 'source' field"}), 400
     upload_id = body.get("upload_id")
     if upload_id is not None and (not isinstance(upload_id, str) or len(upload_id) != 32
@@ -2564,8 +2663,14 @@ def _set_source_for_owner(lab_id, cam_id):
         return jsonify({"error": "Analysis session is not available"}), 404
     if existing and existing.get("status") in {"completed", "cancelled"}:
         return jsonify({"error": "Create a new analysis round"}), 409
+    if browser_camera and existing:
+        return jsonify({"error": "Create a new analysis round"}), 409
     if (lab_id, cam_id) in video_sources:
         return jsonify({"error": "Stop this source before starting another"}), 409
+    if browser_camera:
+        return _start_browser_source(lab_id, cam_id, body, analysis_interval)
+    if any(buf.get("browser_camera") is not None for buf in frame_buffers.values()):
+        return jsonify({"error": "Stop the browser camera before starting another source"}), 409
     if supabase_archive is not None and CONFIG.supabase_auth_enabled:
         try:
             remote_owner = supabase_archive.get_owner(lab_id)
@@ -2661,6 +2766,117 @@ def _set_source_for_owner(lab_id, cam_id):
     return jsonify(payload)
 
 
+def _start_browser_source(lab_id, cam_id, body, analysis_interval):
+    if not CONFIG.local_auth_enabled or not CONFIG.browser_camera_enabled:
+        return _no_store(jsonify({"error": "Browser camera is disabled", "code": "BROWSER_CAMERA_DISABLED"})), 400
+    if body.get("source") is not None or body.get("upload_id") is not None:
+        return _no_store(jsonify({"error": "Browser camera cannot use a file or device index"})), 400
+    if any(buf.get("running") or buf.get("browser_camera") is not None
+           for buf in frame_buffers.values()):
+        return _no_store(jsonify({"error": "Stop the active source before opening a browser camera"})), 409
+    if blocked := _recheck_local_login():
+        return blocked
+    _set_session_name(lab_id, body.get("session_name"))
+    try:
+        session_database.upsert_session(
+            lab_id, name=_session_label(lab_id), room_name=body.get("room_name"),
+            course_name=body.get("course_name"), source_type="webcam",
+            owner_id=g.login_identity[1], analysis_interval_seconds=analysis_interval,
+            source_label="Browser camera", recording_started_at=None,
+            reset_tracking=True, report_policy=REPORT_POLICY, video_source_binding=None,
+        )
+        evidence_store.clear_session(lab_id)
+    except Exception:
+        app.logger.exception("Unable to create browser camera round")
+        return _no_store(jsonify({"error": "Unable to create analysis session"})), 500
+    camera = {
+        "capture_id": uuid.uuid4().hex, "login": g.login_identity,
+        "last_received": time.monotonic(), "last_attempt": None, "sequence": 0,
+        "ingress_socket": None,
+    }
+    _start_capture(lab_id, cam_id, -1, {
+        "processing_mode": "realtime", "capture_transport": "browser",
+        "analysis_interval_seconds": analysis_interval, "report_policy": dict(REPORT_POLICY),
+    }, browser_camera=camera)
+    return _no_store(jsonify({
+        "ok": True, "lab_id": lab_id, "cam_id": cam_id,
+        "session_name": _session_label(lab_id), "source_type": "webcam",
+        "capture_transport": "browser", "capture_id": camera["capture_id"],
+        "frame_max_fps": BROWSER_CAMERA_FPS, "processing_mode": "realtime",
+    }))
+
+
+@app.post("/api/sources/<lab_id>/<int:cam_id>/frames")
+def receive_browser_frame(lab_id, cam_id):
+    def reject(message, code):
+        return _no_store(jsonify({"error": message})), code
+
+    if not CONFIG.local_auth_enabled or not CONFIG.browser_camera_enabled:
+        return reject("Browser camera is disabled", 403)
+    if request.mimetype != "image/jpeg" or request.content_length is None:
+        return reject("Expected a JPEG with content length", 400)
+    if not 0 < request.content_length <= MAX_FRAME_BYTES:
+        return reject("Camera frame size exceeds limit", 413)
+    sequence = request.headers.get("X-ClassMood-Frame-Sequence", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", sequence):
+        return reject("Invalid frame sequence", 400)
+    sequence = int(sequence)
+    key = (lab_id, cam_id)
+    with source_start_lock:
+        buf = frame_buffers.get(key)
+        camera = buf.get("browser_camera") if buf else None
+        if camera is None or not _capture_is_current(key, buf):
+            return reject("Camera round is not running", 409)
+        if camera["login"] != g.login_identity or camera["capture_id"] != request.headers.get("X-ClassMood-Capture"):
+            return reject("Camera producer does not match", 403)
+        if sequence <= camera["sequence"]:
+            return reject("Frame sequence is stale", 409)
+        now = time.monotonic()
+        if now - camera["last_received"] >= BROWSER_CAMERA_TIMEOUT:
+            return reject("Camera round timed out", 409)
+        if camera["last_attempt"] is not None and now - camera["last_attempt"] < 0.195:
+            return reject("Camera frame rate exceeded", 429)
+        if not browser_frame_ingress.acquire(blocking=False):
+            return reject("Another camera frame is pending", 429)
+        camera["last_attempt"] = now
+        ingress_socket = request.environ.get("werkzeug.socket")
+        camera["ingress_socket"] = ingress_socket if isinstance(ingress_socket, socket.socket) else None
+    previous_timeout = None
+    try:
+        try:
+            if camera["ingress_socket"] is not None:
+                previous_timeout = camera["ingress_socket"].gettimeout()
+                camera["ingress_socket"].settimeout(2.0)
+            data = request.stream.read(MAX_FRAME_BYTES + 1)
+            if len(data) > MAX_FRAME_BYTES:
+                return reject("Camera frame size exceeds limit", 413)
+            frame = decode_frame(data)
+            received = time.monotonic()
+        except (InvalidFrame, cv2.error, OSError):
+            return reject("Invalid JPEG camera frame", 400)
+        with source_start_lock:
+            if blocked := _recheck_local_login():
+                return blocked
+            if not _capture_is_current(key, buf) or session_database.deletion_record(lab_id):
+                return reject("Camera round is not running", 409)
+            if received - camera["last_received"] >= BROWSER_CAMERA_TIMEOUT:
+                return reject("Camera round timed out", 409)
+            camera["sequence"] = sequence
+            camera["last_received"] = received
+            started = source_states[key]["started_monotonic"]
+            _store_buffer_frame(buf, frame, position_seconds=received - started)
+        return _no_store(jsonify({"ok": True})), 202
+    finally:
+        with source_start_lock:
+            if camera["ingress_socket"] is not None:
+                try:
+                    camera["ingress_socket"].settimeout(previous_timeout)
+                except OSError:
+                    pass
+                camera["ingress_socket"] = None
+            browser_frame_ingress.release()
+
+
 @app.route("/api/sources/<lab_id>/<int:cam_id>", methods=["DELETE"])
 @_serialize_local_changes
 def delete_source(lab_id, cam_id):
@@ -2675,7 +2891,8 @@ def delete_source(lab_id, cam_id):
         stored = session_database.get_session(lab_id)
         if stored is None or not _owns_local_session(lab_id):
             return _no_store(jsonify({"error": "Analysis session not found"})), 404
-        _stop_capture(lab_id, cam_id)
+        if not _stop_capture(lab_id, cam_id):
+            return _no_store(jsonify({"error": "Unable to finish camera round; retry saving"})), 503
     return jsonify({"ok": True})
 
 
